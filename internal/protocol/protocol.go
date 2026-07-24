@@ -18,7 +18,12 @@ const ProtocolVersion = 1
 //        对齐 MCSM 父进程逻辑(detached:false),消除守护进程重启后的孤儿/重复进程。
 // 1.0.4: 修复 logs --follow 帧顺序 bug——handleFollow 必须先发 Response{OK} 再补 tail,
 //        否则 client 把首条 LogLine 误当 Response、返回空错误,导致控制台 WS 秒断。
-const Version = "1.0.4"
+// 1.0.5: 给子进程注入 UTF-8 locale(childEnv),修复 systemd --user 下 LANG 缺失导致
+//        JVM 把中文输出成 '?' 的问题。
+// 1.1.0: PTY 子进程模型(二期)。子进程 stdin/stdout/stderr 接入伪终端 pts,isatty()=真,
+//        程序(MC 服务端 jansi 等)输出 ANSI 颜色码,前端 xterm 渲染彩色控制台。
+//        PTY 分配失败自动回退管道模型(功能完整、仅无颜色)。依赖 golang.org/x/sys。
+const Version = "1.1.0"
 
 // 请求类型
 const (

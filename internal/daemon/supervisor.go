@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -40,7 +41,8 @@ type managedProc struct {
 	name string
 
 	cmd   *exec.Cmd      // 当前进程(未运行为 nil)
-	stdin io.WriteCloser // 子进程标准输入管道
+	stdin io.WriteCloser // 子进程标准输入(PTY 模式=ptmx,pipe 模式=stdin pipe)
+	ptmx  *os.File       // PTY master(仅 PTY 模式非 nil);pipe 回退模式为 nil
 
 	running   bool
 	pid       int
@@ -54,6 +56,35 @@ type managedProc struct {
 
 	// follow 订阅者:每个订阅者一个带缓冲的 channel
 	subs map[chan string]struct{}
+}
+
+// childEnv 为子进程构造环境变量:在继承 daemon 环境的基础上,
+// 确保 locale 为 UTF-8。根因:systemd --user / 精简 shell 下 LANG 常为空或 C,
+// 导致 JVM 的 sun.jnu.encoding / file.encoding 退化成 ASCII,输出中文时
+// 【在 JVM 内部就被替换成 '?'】——字节到达管道前已损坏,下游再正确也无法还原。
+// 策略:若现有 locale(LC_ALL > LC_CTYPE > LANG 优先级)已含 "UTF-8"/"utf8" 则原样保留
+// (尊重用户显式设置,如 zh_CN.UTF-8);否则强制注入 LC_ALL=C.UTF-8 兜底。
+func childEnv() []string {
+	env := os.Environ()
+
+	lower := func(key string) string {
+		for _, kv := range env {
+			if i := strings.IndexByte(kv, '='); i >= 0 && kv[:i] == key {
+				return strings.ToLower(kv[i+1:])
+			}
+		}
+		return ""
+	}
+	hasUTF8 := func(v string) bool {
+		return strings.Contains(v, "utf-8") || strings.Contains(v, "utf8")
+	}
+
+	// 有效 locale:LC_ALL 覆盖一切,其次 LC_CTYPE,最后 LANG
+	if hasUTF8(lower("LC_ALL")) || hasUTF8(lower("LC_CTYPE")) || hasUTF8(lower("LANG")) {
+		return env // 已是 UTF-8,不动
+	}
+	// 兜底:强制 UTF-8。C.UTF-8 现代 glibc/musl 均内置,无需 locale-gen。
+	return append(env, "LC_ALL=C.UTF-8")
 }
 
 func newManagedProc(name string) *managedProc {
@@ -218,32 +249,60 @@ func (s *Supervisor) Start(name string) error {
 	// 通过 sh -c 执行命令;command 作为独立参数传入,不做字符串拼接,name/dir 不进 shell
 	cmd := exec.Command("sh", "-c", inst.Command)
 	cmd.Dir = inst.Dir
-	// 关键(MCSM 父进程模型,对齐 general_start.ts 的 detached:false):
-	// 用 Setpgid 让子进程成为【独立进程组】首进程(pgid==pid),便于 kill(-pid) 结束整棵进程树;
-	// 但【不】用 Setsid——子进程保持与守护进程同一会话,生命周期绑定守护进程:
-	//   * 守护进程由 systemd 托管时,restart/stop 通过 cgroup 一并回收全部子进程,
-	//     重启后由 StartAutostart 重新拉起 autostart 实例,运行态始终等于内存(无孤儿/无重复)。
-	//   * 守护进程自身已脱离 SSH 会话(systemd 托管或 spawnDaemon 时均 Setsid),
-	//     子进程骑在守护进程上,故 SSH 登出不波及实例,无需在子进程再 Setsid。
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// 注入 UTF-8 locale,避免 JVM 等在 LANG 缺失时把中文输出成 '?'(详见 childEnv)。
+	cmd.Env = childEnv()
 
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return fmt.Errorf("创建 stdin 管道失败: %w", err)
-	}
-	// 合并 stdout+stderr 到一个 pipe
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return fmt.Errorf("创建 stdout 管道失败: %w", err)
-	}
-	cmd.Stderr = cmd.Stdout // 复用同一写端,合并两路输出
+	var (
+		reader io.ReadCloser // 供 pump 读取的合并输出
+		writer io.WriteCloser // 供 SendCommand 写入的子进程 stdin
+		ptmx   *os.File       // PTY master(PTY 模式非 nil)
+	)
 
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("启动实例 %q 失败: %w", name, err)
+	// 优先 PTY 模型:给子进程真终端,使 isatty() 为真 → 程序输出 ANSI 颜色(如 MC 服务端 jansi)。
+	// TERM 让程序知道终端类型;窗口尺寸固定 40x120(只读控制台,程序据此决定换行/进度条宽度)。
+	if pm, pts, err := openPTY(); err == nil {
+		setWinsize(pm, 40, 120)
+		// 子进程 stdin/stdout/stderr 全接 pts;Setsid+Setctty 使 pts 成为其控制终端。
+		// 生命周期:daemon 持有 ptmx,daemon 死亡 → ptmx 关闭 → 前台进程组收 SIGHUP 自动终止,
+		// 天然实现"绑定守护进程"(比 pipe 模型的 Setpgid 更强);Setctty 后 pgid==pid,kill(-pid) 仍杀整树。
+		cmd.Stdin = pts
+		cmd.Stdout = pts
+		cmd.Stderr = pts
+		cmd.Env = append(cmd.Env, "TERM=xterm-256color")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+		if err := cmd.Start(); err != nil {
+			_ = pm.Close()
+			_ = pts.Close()
+			return fmt.Errorf("启动实例 %q(PTY)失败: %w", name, err)
+		}
+		_ = pts.Close() // 父进程不需要 slave;子进程已持有其副本
+		reader = pm
+		writer = pm
+		ptmx = pm
+	} else {
+		// PTY 分配失败 → 回退 pipe 模型(功能完整,仅无颜色)。
+		// 此路径沿用 Setpgid(独立进程组、同会话、绑定守护进程),kill(-pid) 杀整树。
+		fmt.Fprintf(os.Stderr, "[minimcsm] 实例 %q PTY 分配失败,回退管道模式(无颜色): %v\n", name, err)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		stdin, e := cmd.StdinPipe()
+		if e != nil {
+			return fmt.Errorf("创建 stdin 管道失败: %w", e)
+		}
+		stdout, e := cmd.StdoutPipe()
+		if e != nil {
+			return fmt.Errorf("创建 stdout 管道失败: %w", e)
+		}
+		cmd.Stderr = cmd.Stdout // 合并两路输出
+		if e := cmd.Start(); e != nil {
+			return fmt.Errorf("启动实例 %q 失败: %w", name, e)
+		}
+		reader = stdout
+		writer = stdin
 	}
 
 	p.cmd = cmd
-	p.stdin = stdin
+	p.stdin = writer
+	p.ptmx = ptmx
 	p.running = true
 	p.pid = cmd.Process.Pid
 	p.exitCode = 0
@@ -254,7 +313,7 @@ func (s *Supervisor) Start(name string) error {
 	logFile, _ := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 
 	// 读日志 goroutine:逐行 ①写磁盘 ②入环形缓冲 ③广播
-	go s.pump(p, stdout, logFile)
+	go s.pump(p, reader, logFile)
 	// 回收 goroutine:等待进程退出,记录退出码
 	go s.reap(p, cmd, logFile)
 
