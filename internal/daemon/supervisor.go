@@ -1,3 +1,5 @@
+//go:build linux
+
 /*
  * 项目名称：CyanSSH 连接平台 — MiniMCSM 后台进程管理器
  * 著作权人：大庆方韵网络信息科技有限公司  葛宝艳  张峰帆
@@ -7,8 +9,6 @@
  * 本程序受著作权法和国际公约保护，未经许可不得复制或分发
  * 功能: 进程监管核心——启停/重启子进程、独立会话、环形日志缓冲、stdin 转发、follow 订阅
  */
-
-//go:build linux
 
 package daemon
 
@@ -34,6 +34,14 @@ const ringSize = 1000
 // stopTimeout SIGTERM 后等待进程自行退出的时间，超时则 SIGKILL
 const stopTimeout = 5 * time.Second
 
+// 自动重启 crash-loop 保护:滑动窗口内自动重启次数超过阈值则暂停自动重启,
+// 避免"启动即崩"的进程被无限疯狂拉起拖垮机器。用户手动 start/restart 不受此限。
+const (
+	restartWindow   = 60 * time.Second // 统计窗口
+	restartMaxInWin = 5                // 窗口内最多自动重启次数
+	restartDelay    = 1 * time.Second  // 每次自动重启前的短暂延迟(给端口释放等留时间)
+)
+
 // managedProc 描述一个正在被监管(可能未运行)的进程实例
 type managedProc struct {
 	mu sync.Mutex
@@ -48,6 +56,12 @@ type managedProc struct {
 	pid       int
 	exitCode  int
 	startedAt time.Time
+
+	// userStopping 标记"本次退出是用户主动触发的"(Stop/Restart/Remove/StopAll 在杀进程前置位)。
+	// reap 据此决定是否自动重启:仅当【非】用户主动停止时才可能自动重启。
+	userStopping bool
+	// restartHistory 最近若干次【自动】重启的时间戳,用于 crash-loop 保护(见 reap)。
+	restartHistory []time.Time
 
 	// 环形缓冲区:保留最近 ringSize 行日志
 	ring    []string
@@ -158,7 +172,7 @@ func (s *Supervisor) proc(name string) *managedProc {
 }
 
 // Create 创建实例(仅登记配置,不启动)
-func (s *Supervisor) Create(name, dir, command string, autostart bool) error {
+func (s *Supervisor) Create(name, dir, command string, autostart, autoRestart bool) error {
 	if err := config.ValidateName(name); err != nil {
 		return err
 	}
@@ -169,18 +183,19 @@ func (s *Supervisor) Create(name, dir, command string, autostart bool) error {
 		return fmt.Errorf("工作目录不能为空")
 	}
 	inst := &config.Instance{
-		Name:      name,
-		Dir:       dir,
-		Command:   command,
-		Autostart: autostart,
+		Name:        name,
+		Dir:         dir,
+		Command:     command,
+		Autostart:   autostart,
+		AutoRestart: autoRestart,
 	}
 	return s.store.Add(inst)
 }
 
 // Update 更新实例配置(可选重命名)。
-// dir/command/autostart 为编辑后的完整新值,只更新存储的配置,下次 start 时生效,不动当前运行的进程。
+// dir/command/autostart/autoRestart 为编辑后的完整新值,只更新存储的配置,下次 start 时生效,不动当前运行的进程。
 // 重命名(newName 非空且 != name)要求实例已停止;若正在运行则返回错误。
-func (s *Supervisor) Update(name, newName, dir, command string, autostart bool) error {
+func (s *Supervisor) Update(name, newName, dir, command string, autostart, autoRestart bool) error {
 	if _, ok := s.store.Get(name); !ok {
 		return fmt.Errorf("实例 %q 不存在", name)
 	}
@@ -204,7 +219,7 @@ func (s *Supervisor) Update(name, newName, dir, command string, autostart bool) 
 	}
 
 	// 先落库(仍持 Supervisor 锁,保证与 procs map 迁移的原子性)
-	if err := s.store.Update(name, newName, dir, command, autostart); err != nil {
+	if err := s.store.Update(name, newName, dir, command, autostart, autoRestart); err != nil {
 		s.mu.Unlock()
 		return err
 	}
@@ -253,7 +268,7 @@ func (s *Supervisor) Start(name string) error {
 	cmd.Env = childEnv()
 
 	var (
-		reader io.ReadCloser // 供 pump 读取的合并输出
+		reader io.ReadCloser  // 供 pump 读取的合并输出
 		writer io.WriteCloser // 供 SendCommand 写入的子进程 stdin
 		ptmx   *os.File       // PTY master(PTY 模式非 nil)
 	)
@@ -307,6 +322,8 @@ func (s *Supervisor) Start(name string) error {
 	p.pid = cmd.Process.Pid
 	p.exitCode = 0
 	p.startedAt = time.Now()
+	// 新一轮运行开始:清除"用户主动停止"标记,下一次退出的性质由本轮实际情况决定。
+	p.userStopping = false
 
 	// 打开(追加)磁盘日志文件
 	logPath := filepath.Join(config.LogDir(), name+".log")
@@ -347,15 +364,66 @@ func (s *Supervisor) reap(p *managedProc, cmd *exec.Cmd, logFile *os.File) {
 	} else {
 		p.exitCode = 0
 	}
-	// 清理运行态引用
+	// 清理运行态引用(PTY 模式 stdin 与 ptmx 同一 *os.File,关一次即可)
 	if p.stdin != nil {
 		_ = p.stdin.Close()
 		p.stdin = nil
 	}
+	p.ptmx = nil
 	p.cmd = nil
+	userStopped := p.userStopping
 	p.mu.Unlock()
 	if logFile != nil {
 		_ = logFile.Close()
+	}
+
+	// ===== 自动重启决策 =====
+	// 用户主动停止(Stop/Restart/Remove/StopAll)→ 绝不自动重启。
+	if userStopped {
+		return
+	}
+	// 实例可能已被删除:查配置,不存在则不重启。
+	inst, ok := s.store.Get(p.name)
+	if !ok || !inst.AutoRestart {
+		return
+	}
+	// crash-loop 保护:滑动窗口内自动重启次数超限则暂停,防止"启动即崩"疯狂拉起。
+	now := time.Now()
+	p.mu.Lock()
+	// 剔除窗口外的旧记录
+	kept := p.restartHistory[:0]
+	for _, t := range p.restartHistory {
+		if now.Sub(t) < restartWindow {
+			kept = append(kept, t)
+		}
+	}
+	p.restartHistory = kept
+	if len(p.restartHistory) >= restartMaxInWin {
+		p.mu.Unlock()
+		fmt.Fprintf(os.Stderr, "[minimcsm] 实例 %q 在 %s 内自动重启超过 %d 次,疑似崩溃循环,已暂停自动重启(手动 start 可恢复)\n",
+			p.name, restartWindow, restartMaxInWin)
+		p.appendLine(fmt.Sprintf("[minimcsm] 自动重启过于频繁(疑似崩溃循环),已暂停。手动启动可恢复。"))
+		return
+	}
+	p.restartHistory = append(p.restartHistory, now)
+	p.mu.Unlock()
+
+	// 延迟后重启(给端口/文件锁释放留时间);再次确认未被用户抢先停止/删除。
+	time.Sleep(restartDelay)
+	if _, ok := s.store.Get(p.name); !ok {
+		return
+	}
+	p.mu.Lock()
+	stillStopping := p.userStopping
+	running := p.running
+	p.mu.Unlock()
+	if stillStopping || running {
+		return // 期间用户已介入或已被重新拉起
+	}
+	p.appendLine("[minimcsm] 进程退出,自动重启中...")
+	if err := s.Start(p.name); err != nil {
+		fmt.Fprintf(os.Stderr, "[minimcsm] 实例 %q 自动重启失败: %v\n", p.name, err)
+		p.appendLine(fmt.Sprintf("[minimcsm] 自动重启失败: %v", err))
 	}
 }
 
@@ -367,10 +435,13 @@ func (s *Supervisor) Stop(name string) error {
 		p.mu.Unlock()
 		return fmt.Errorf("实例 %q 未在运行", name)
 	}
+	// 标记本次退出为"用户主动停止",reap 据此【不】自动重启(否则停止按钮会被自动拉起架空)。
+	// Restart/Remove/StopAll 均经本函数,故一并继承该保护。
+	p.userStopping = true
 	pid := p.pid
 	p.mu.Unlock()
 
-	// Setsid 后子进程 PGID == PID,向 -pid 发信号即作用于整个进程组
+	// Setpgid/Setsid 后子进程 PGID == PID,向 -pid 发信号即作用于整个进程组
 	_ = syscall.Kill(-pid, syscall.SIGTERM)
 
 	// 轮询等待退出
@@ -424,11 +495,12 @@ func (s *Supervisor) SendCommand(name, line string) error {
 // stateOf 组装某实例的 InstanceState(inst 为持久化配置)
 func (s *Supervisor) stateOf(inst *config.Instance) protocol.InstanceState {
 	st := protocol.InstanceState{
-		Name:      inst.Name,
-		Dir:       inst.Dir,
-		Command:   inst.Command,
-		Autostart: inst.Autostart,
-		CreatedAt: inst.CreatedAt,
+		Name:        inst.Name,
+		Dir:         inst.Dir,
+		Command:     inst.Command,
+		Autostart:   inst.Autostart,
+		AutoRestart: inst.AutoRestart,
+		CreatedAt:   inst.CreatedAt,
 	}
 	s.mu.Lock()
 	p := s.procs[inst.Name]

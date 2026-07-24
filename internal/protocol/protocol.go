@@ -15,15 +15,26 @@ const ProtocolVersion = 1
 // Version 是 minimcsm 的构建版本(单一真相源)。CLI、daemon、ping 上报都引用它。
 // 升级功能时改这里；CyanSSH 部署器的期望版本需与之保持一致。
 // 1.0.3: 子进程模型由 Setsid(独立会话)改为 Setpgid(独立进程组、绑定守护进程生命周期),
-//        对齐 MCSM 父进程逻辑(detached:false),消除守护进程重启后的孤儿/重复进程。
+//
+//	对齐 MCSM 父进程逻辑(detached:false),消除守护进程重启后的孤儿/重复进程。
+//
 // 1.0.4: 修复 logs --follow 帧顺序 bug——handleFollow 必须先发 Response{OK} 再补 tail,
-//        否则 client 把首条 LogLine 误当 Response、返回空错误,导致控制台 WS 秒断。
+//
+//	否则 client 把首条 LogLine 误当 Response、返回空错误,导致控制台 WS 秒断。
+//
 // 1.0.5: 给子进程注入 UTF-8 locale(childEnv),修复 systemd --user 下 LANG 缺失导致
-//        JVM 把中文输出成 '?' 的问题。
+//
+//	JVM 把中文输出成 '?' 的问题。
+//
 // 1.1.0: PTY 子进程模型(二期)。子进程 stdin/stdout/stderr 接入伪终端 pts,isatty()=真,
-//        程序(MC 服务端 jansi 等)输出 ANSI 颜色码,前端 xterm 渲染彩色控制台。
-//        PTY 分配失败自动回退管道模型(功能完整、仅无颜色)。依赖 golang.org/x/sys。
-const Version = "1.1.0"
+//
+//	程序(MC 服务端 jansi 等)输出 ANSI 颜色码,前端 xterm 渲染彩色控制台。
+//	PTY 分配失败自动回退管道模型(功能完整、仅无颜色)。依赖 golang.org/x/sys。
+//
+// 1.2.0: 自动重启(AutoRestart)。进程退出后自动拉起;用户主动 停止/重启/删除 除外。
+//
+//	含 crash-loop 保护(60s 内超限则暂停自动重启)。
+const Version = "1.2.0"
 
 // 请求类型
 const (
@@ -48,21 +59,24 @@ type Request struct {
 	Dir       string `json:"dir,omitempty"`     // create: 工作目录
 	Command   string `json:"command,omitempty"` // create: 启动命令行;send: 要写入 stdin 的命令
 	Autostart bool   `json:"autostart,omitempty"`
-	Tail      int    `json:"tail,omitempty"`   // logs: 返回最后 N 行
-	Follow    bool   `json:"follow,omitempty"` // logs: 是否持续跟随
+	// AutoRestart 无 omitempty:false 也必须显式传输,否则 update 关闭该开关时会因字段被省略而无法生效。
+	AutoRestart bool `json:"autoRestart"`
+	Tail        int  `json:"tail,omitempty"`   // logs: 返回最后 N 行
+	Follow      bool `json:"follow,omitempty"` // logs: 是否持续跟随
 }
 
 // InstanceState 描述一个被管理实例的运行状态
 type InstanceState struct {
-	Name      string `json:"name"`
-	Dir       string `json:"dir"`
-	Command   string `json:"command"`
-	Autostart bool   `json:"autostart"`
-	Running   bool   `json:"running"`
-	PID       int    `json:"pid"`
-	ExitCode  int    `json:"exitCode"`
-	StartedAt string `json:"startedAt,omitempty"`
-	CreatedAt string `json:"createdAt,omitempty"`
+	Name        string `json:"name"`
+	Dir         string `json:"dir"`
+	Command     string `json:"command"`
+	Autostart   bool   `json:"autostart"`
+	AutoRestart bool   `json:"autoRestart"`
+	Running     bool   `json:"running"`
+	PID         int    `json:"pid"`
+	ExitCode    int    `json:"exitCode"`
+	StartedAt   string `json:"startedAt,omitempty"`
+	CreatedAt   string `json:"createdAt,omitempty"`
 }
 
 // Response 是守护进程对一条请求的应答(单行 JSON)

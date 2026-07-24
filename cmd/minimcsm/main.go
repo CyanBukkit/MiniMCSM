@@ -1,3 +1,5 @@
+//go:build linux
+
 /*
  * 项目名称：CyanSSH 连接平台 — MiniMCSM 后台进程管理器
  * 著作权人：大庆方韵网络信息科技有限公司  葛宝艳  张峰帆
@@ -7,8 +9,6 @@
  * 本程序受著作权法和国际公约保护，未经许可不得复制或分发
  * 功能: CLI 主入口(也是 daemon 入口),纯用户态,不越权、不监听网络端口
  */
-
-//go:build linux
 
 package main
 
@@ -74,8 +74,8 @@ func usage() {
   minimcsm daemon                            前台运行守护进程(通常由 systemd 托管)
   minimcsm install                           安装 systemd --user 服务并开机自启
   minimcsm uninstall                         卸载 systemd --user 服务
-  minimcsm create --name X --dir /path --command "..." [--autostart]
-  minimcsm update --name X [--newname Y] --dir /path --command "..." --autostart=true|false [--json]
+  minimcsm create --name X --dir /path --command "..." [--autostart] [--autorestart]
+  minimcsm update --name X [--newname Y] --dir /path --command "..." --autostart=true|false --autorestart=true|false [--json]
   minimcsm start   --name X
   minimcsm stop    --name X
   minimcsm restart --name X
@@ -136,6 +136,7 @@ func runCreate(args []string) {
 	dir := fs.String("dir", "", "工作目录(绝对路径)")
 	command := fs.String("command", "", "启动命令行")
 	autostart := fs.Bool("autostart", false, "守护进程启动时自动拉起")
+	autoRestart := fs.Bool("autorestart", false, "进程退出后自动重启(用户主动停止除外)")
 	asJSON := fs.Bool("json", false, "输出 JSON")
 	_ = fs.Parse(args)
 
@@ -147,7 +148,7 @@ func runCreate(args []string) {
 	defer c.Close()
 	resp, err := c.Do(protocol.Request{
 		Kind: protocol.KindCreate, Name: *name, Dir: *dir,
-		Command: *command, Autostart: *autostart,
+		Command: *command, Autostart: *autostart, AutoRestart: *autoRestart,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "错误:", err)
@@ -164,6 +165,7 @@ func runUpdate(args []string) {
 	dir := fs.String("dir", "", "工作目录(绝对路径)")
 	command := fs.String("command", "", "启动命令行")
 	autostart := fs.Bool("autostart", false, "守护进程启动时自动拉起")
+	autoRestart := fs.Bool("autorestart", false, "进程退出后自动重启(用户主动停止除外)")
 	asJSON := fs.Bool("json", false, "输出 JSON")
 	_ = fs.Parse(args)
 
@@ -175,7 +177,7 @@ func runUpdate(args []string) {
 	defer c.Close()
 	resp, err := c.Do(protocol.Request{
 		Kind: protocol.KindUpdate, Name: *name, NewName: *newName,
-		Dir: *dir, Command: *command, Autostart: *autostart,
+		Dir: *dir, Command: *command, Autostart: *autostart, AutoRestart: *autoRestart,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "错误:", err)
@@ -276,6 +278,7 @@ func printState(st protocol.InstanceState) {
 	fmt.Printf("目录:     %s\n", st.Dir)
 	fmt.Printf("命令:     %s\n", st.Command)
 	fmt.Printf("自动启动: %v\n", st.Autostart)
+	fmt.Printf("自动重启: %v\n", st.AutoRestart)
 	if st.StartedAt != "" {
 		fmt.Printf("启动时间: %s\n", st.StartedAt)
 	}

@@ -21,11 +21,12 @@ import (
 
 // Instance 是一个被管理进程的持久化配置
 type Instance struct {
-	Name      string `json:"name"`
-	Dir       string `json:"dir"`       // 工作目录(绝对路径)
-	Command   string `json:"command"`   // 启动命令行(通过 sh -c 执行)
-	Autostart bool   `json:"autostart"` // 守护进程启动时是否自动拉起
-	CreatedAt string `json:"createdAt"`
+	Name        string `json:"name"`
+	Dir         string `json:"dir"`         // 工作目录(绝对路径)
+	Command     string `json:"command"`     // 启动命令行(通过 sh -c 执行)
+	Autostart   bool   `json:"autostart"`   // 守护进程启动时是否自动拉起
+	AutoRestart bool   `json:"autoRestart"` // 进程退出后是否自动重启(用户主动 停止/重启/删除 除外)
+	CreatedAt   string `json:"createdAt"`
 }
 
 // validName 实例名白名单:只允许字母数字下划线连字符，防止路径穿越/命令注入
@@ -148,9 +149,9 @@ func (s *Store) Add(inst *Instance) error {
 
 // Update 更新实例配置(可选重命名)。
 // name 定位现有实例;newName 非空且不等于 name 时执行重命名(校验合法性与重名);
-// dir/command/autostart 为编辑后的完整新值,直接整体替换。CreatedAt 保持不变。
+// dir/command/autostart/autoRestart 为编辑后的完整新值,直接整体替换。CreatedAt 保持不变。
 // 注意:本层只负责数据更新,重命名是否要求实例已停止由上层(supervisor)判断。
-func (s *Store) Update(name, newName, dir, command string, autostart bool) error {
+func (s *Store) Update(name, newName, dir, command string, autostart, autoRestart bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -177,6 +178,7 @@ func (s *Store) Update(name, newName, dir, command string, autostart bool) error
 	inst.Dir = dir
 	inst.Command = command
 	inst.Autostart = autostart
+	inst.AutoRestart = autoRestart
 
 	return s.save()
 }

@@ -1,3 +1,5 @@
+//go:build linux
+
 /*
  * 项目名称：CyanSSH 连接平台 — MiniMCSM 后台进程管理器
  * 著作权人：大庆方韵网络信息科技有限公司  葛宝艳  张峰帆
@@ -7,8 +9,6 @@
  * 本程序受著作权法和国际公约保护，未经许可不得复制或分发
  * 功能: Unix socket 服务端——监听连接、分发请求到 Supervisor、优雅退出
  */
-
-//go:build linux
 
 package daemon
 
@@ -117,13 +117,13 @@ func dispatch(sup *Supervisor, req protocol.Request) protocol.Response {
 		return protocol.Response{OK: true, List: sup.List()}
 
 	case protocol.KindCreate:
-		if err := sup.Create(req.Name, req.Dir, req.Command, req.Autostart); err != nil {
+		if err := sup.Create(req.Name, req.Dir, req.Command, req.Autostart, req.AutoRestart); err != nil {
 			return protocol.Response{OK: false, Error: err.Error()}
 		}
 		return protocol.Response{OK: true, Message: fmt.Sprintf("实例 %q 已创建", req.Name)}
 
 	case protocol.KindUpdate:
-		if err := sup.Update(req.Name, req.NewName, req.Dir, req.Command, req.Autostart); err != nil {
+		if err := sup.Update(req.Name, req.NewName, req.Dir, req.Command, req.Autostart, req.AutoRestart); err != nil {
 			return protocol.Response{OK: false, Error: err.Error()}
 		}
 		// 查询更新后最终名的状态(重命名时用 newName,否则用 name)
