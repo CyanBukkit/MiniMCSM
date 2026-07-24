@@ -1,0 +1,78 @@
+/*
+ * 项目名称：CyanSSH 连接平台 — MiniMCSM 后台进程管理器
+ * 著作权人：大庆方韵网络信息科技有限公司  葛宝艳  张峰帆
+ * 版本号：V1.0
+ * 版权所有 (c) 2025 大庆方韵网络信息科技有限公司
+ *
+ * 本程序受著作权法和国际公约保护，未经许可不得复制或分发
+ * 功能: CLI 与守护进程之间的 Unix socket 通信协议(换行分隔 JSON)
+ */
+package protocol
+
+// ProtocolVersion 协议版本，客户端/守护进程握手时可校验
+const ProtocolVersion = 1
+
+// Version 是 minimcsm 的构建版本(单一真相源)。CLI、daemon、ping 上报都引用它。
+// 升级功能时改这里；CyanSSH 部署器的期望版本需与之保持一致。
+// 1.0.3: 子进程模型由 Setsid(独立会话)改为 Setpgid(独立进程组、绑定守护进程生命周期),
+//        对齐 MCSM 父进程逻辑(detached:false),消除守护进程重启后的孤儿/重复进程。
+// 1.0.4: 修复 logs --follow 帧顺序 bug——handleFollow 必须先发 Response{OK} 再补 tail,
+//        否则 client 把首条 LogLine 误当 Response、返回空错误,导致控制台 WS 秒断。
+const Version = "1.0.4"
+
+// 请求类型
+const (
+	KindPing    = "ping"    // 探活
+	KindList    = "list"    // 列出所有实例
+	KindCreate  = "create"  // 创建实例(不自动启动)
+	KindRemove  = "remove"  // 删除实例(先停止)
+	KindStart   = "start"   // 启动实例
+	KindStop    = "stop"    // 停止实例
+	KindRestart = "restart" // 重启实例
+	KindUpdate  = "update"  // 编辑/更新实例配置
+	KindStatus  = "status"  // 查询单个实例状态
+	KindLogs    = "logs"    // 拉取/跟随日志
+	KindSend    = "send"    // 向实例 stdin 写入一行命令
+)
+
+// Request 是 CLI 发给守护进程的一条请求(单行 JSON)
+type Request struct {
+	Kind      string `json:"kind"`
+	Name      string `json:"name,omitempty"`
+	NewName   string `json:"newName,omitempty"` // update: 新实例名(非空表示重命名)
+	Dir       string `json:"dir,omitempty"`     // create: 工作目录
+	Command   string `json:"command,omitempty"` // create: 启动命令行;send: 要写入 stdin 的命令
+	Autostart bool   `json:"autostart,omitempty"`
+	Tail      int    `json:"tail,omitempty"`   // logs: 返回最后 N 行
+	Follow    bool   `json:"follow,omitempty"` // logs: 是否持续跟随
+}
+
+// InstanceState 描述一个被管理实例的运行状态
+type InstanceState struct {
+	Name      string `json:"name"`
+	Dir       string `json:"dir"`
+	Command   string `json:"command"`
+	Autostart bool   `json:"autostart"`
+	Running   bool   `json:"running"`
+	PID       int    `json:"pid"`
+	ExitCode  int    `json:"exitCode"`
+	StartedAt string `json:"startedAt,omitempty"`
+	CreatedAt string `json:"createdAt,omitempty"`
+}
+
+// Response 是守护进程对一条请求的应答(单行 JSON)
+// 对于 logs --follow：先发一条 Response{OK:true}，随后持续发送 LogLine，直到连接关闭。
+type Response struct {
+	OK       bool            `json:"ok"`
+	Error    string          `json:"error,omitempty"`
+	Message  string          `json:"message,omitempty"`
+	Instance *InstanceState  `json:"instance,omitempty"`
+	List     []InstanceState `json:"list,omitempty"`
+	Lines    []string        `json:"lines,omitempty"`   // logs 非跟随模式：一次性返回的历史行
+	Version  string          `json:"version,omitempty"` // ping 响应携带 daemon 的运行版本(旧版 daemon 不带此字段,可据此判定过期)
+}
+
+// LogLine 是 logs --follow 模式下持续推送的单行日志
+type LogLine struct {
+	Line string `json:"line"`
+}

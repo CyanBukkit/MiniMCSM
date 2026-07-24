@@ -1,0 +1,356 @@
+/*
+ * 项目名称：CyanSSH 连接平台 — MiniMCSM 后台进程管理器
+ * 著作权人：大庆方韵网络信息科技有限公司  葛宝艳  张峰帆
+ * 版本号：V1.0
+ * 版权所有 (c) 2025 大庆方韵网络信息科技有限公司
+ *
+ * 本程序受著作权法和国际公约保护，未经许可不得复制或分发
+ * 功能: CLI 主入口(也是 daemon 入口),纯用户态,不越权、不监听网络端口
+ */
+
+//go:build linux
+
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+
+	"github.com/cyanssh/minimcsm/internal/client"
+	"github.com/cyanssh/minimcsm/internal/config"
+	"github.com/cyanssh/minimcsm/internal/daemon"
+	"github.com/cyanssh/minimcsm/internal/protocol"
+)
+
+// Version 程序版本号（引用 protocol.Version 单一真相源，避免 CLI/daemon 版本漂移）
+const Version = protocol.Version
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(1)
+	}
+	sub := os.Args[1]
+	args := os.Args[2:]
+
+	switch sub {
+	case "daemon":
+		runDaemon()
+	case "install":
+		runInstall()
+	case "uninstall":
+		runUninstall()
+	case "create":
+		runCreate(args)
+	case "update":
+		runUpdate(args)
+	case "start", "stop", "restart", "remove", "status":
+		runSimple(sub, args)
+	case "list":
+		runList(args)
+	case "logs":
+		runLogs(args)
+	case "send":
+		runSend(args)
+	case "ping":
+		runPing(args)
+	case "version", "-v", "--version":
+		fmt.Println("minimcsm " + Version)
+	case "help", "-h", "--help":
+		usage()
+	default:
+		fmt.Fprintf(os.Stderr, "未知命令: %s\n\n", sub)
+		usage()
+		os.Exit(1)
+	}
+}
+
+func usage() {
+	fmt.Print(`minimcsm ` + Version + ` — 用户态后台进程管理器
+
+用法:
+  minimcsm daemon                            前台运行守护进程(通常由 systemd 托管)
+  minimcsm install                           安装 systemd --user 服务并开机自启
+  minimcsm uninstall                         卸载 systemd --user 服务
+  minimcsm create --name X --dir /path --command "..." [--autostart]
+  minimcsm update --name X [--newname Y] --dir /path --command "..." --autostart=true|false [--json]
+  minimcsm start   --name X
+  minimcsm stop    --name X
+  minimcsm restart --name X
+  minimcsm remove  --name X
+  minimcsm status  --name X [--json]
+  minimcsm list    [--json]
+  minimcsm logs    --name X [--tail N] [--follow]
+  minimcsm send    --name X --command "say hello"
+  minimcsm version
+
+面向 CyanSSH 的命令支持 --json 输出机器可解析结果。
+`)
+}
+
+// runDaemon 前台运行守护进程
+func runDaemon() {
+	if err := daemon.Run(config.SocketPath()); err != nil {
+		fmt.Fprintln(os.Stderr, "守护进程错误:", err)
+		os.Exit(1)
+	}
+}
+
+// dial 建立到守护进程的连接(必要时自动拉起 daemon)
+func dial() *client.Client {
+	c, err := client.Dial()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "错误:", err)
+		os.Exit(1)
+	}
+	return c
+}
+
+// emit 根据 asJSON 决定输出原始 JSON 还是人类可读文本
+func emit(resp *protocol.Response, asJSON bool, humanMsg string) {
+	if asJSON {
+		data, _ := json.Marshal(resp)
+		fmt.Println(string(data))
+		if !resp.OK {
+			os.Exit(1)
+		}
+		return
+	}
+	if !resp.OK {
+		fmt.Fprintln(os.Stderr, "失败:", resp.Error)
+		os.Exit(1)
+	}
+	if humanMsg != "" {
+		fmt.Println(humanMsg)
+	} else if resp.Message != "" {
+		fmt.Println(resp.Message)
+	}
+}
+
+// runCreate 创建实例
+func runCreate(args []string) {
+	fs := flag.NewFlagSet("create", flag.ExitOnError)
+	name := fs.String("name", "", "实例名")
+	dir := fs.String("dir", "", "工作目录(绝对路径)")
+	command := fs.String("command", "", "启动命令行")
+	autostart := fs.Bool("autostart", false, "守护进程启动时自动拉起")
+	asJSON := fs.Bool("json", false, "输出 JSON")
+	_ = fs.Parse(args)
+
+	if *name == "" || *dir == "" || *command == "" {
+		fmt.Fprintln(os.Stderr, "错误: --name / --dir / --command 均为必填")
+		os.Exit(1)
+	}
+	c := dial()
+	defer c.Close()
+	resp, err := c.Do(protocol.Request{
+		Kind: protocol.KindCreate, Name: *name, Dir: *dir,
+		Command: *command, Autostart: *autostart,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "错误:", err)
+		os.Exit(1)
+	}
+	emit(resp, *asJSON, "")
+}
+
+// runUpdate 编辑/更新实例(可选重命名)
+func runUpdate(args []string) {
+	fs := flag.NewFlagSet("update", flag.ExitOnError)
+	name := fs.String("name", "", "当前实例名(定位用)")
+	newName := fs.String("newname", "", "新实例名(非空表示重命名)")
+	dir := fs.String("dir", "", "工作目录(绝对路径)")
+	command := fs.String("command", "", "启动命令行")
+	autostart := fs.Bool("autostart", false, "守护进程启动时自动拉起")
+	asJSON := fs.Bool("json", false, "输出 JSON")
+	_ = fs.Parse(args)
+
+	if *name == "" {
+		fmt.Fprintln(os.Stderr, "错误: --name 为必填")
+		os.Exit(1)
+	}
+	c := dial()
+	defer c.Close()
+	resp, err := c.Do(protocol.Request{
+		Kind: protocol.KindUpdate, Name: *name, NewName: *newName,
+		Dir: *dir, Command: *command, Autostart: *autostart,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "错误:", err)
+		os.Exit(1)
+	}
+	emit(resp, *asJSON, "")
+}
+
+// runSimple 处理 start/stop/restart/remove/status(仅需 --name)
+func runSimple(kind string, args []string) {
+	fs := flag.NewFlagSet(kind, flag.ExitOnError)
+	name := fs.String("name", "", "实例名")
+	asJSON := fs.Bool("json", false, "输出 JSON")
+	_ = fs.Parse(args)
+
+	if *name == "" {
+		fmt.Fprintln(os.Stderr, "错误: --name 为必填")
+		os.Exit(1)
+	}
+	c := dial()
+	defer c.Close()
+	resp, err := c.Do(protocol.Request{Kind: kind, Name: *name})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "错误:", err)
+		os.Exit(1)
+	}
+	// status 人读模式下额外打印状态详情
+	if kind == protocol.KindStatus && !*asJSON && resp.OK && resp.Instance != nil {
+		printState(*resp.Instance)
+		return
+	}
+	emit(resp, *asJSON, "")
+}
+
+// runPing 探活并上报【运行中 daemon】的版本(用于 CyanSSH 部署器判断 daemon 是否过期需重启)。
+// --json 输出含 version 字段;旧版 daemon 不带 version,据此可判定过期。
+func runPing(args []string) {
+	fs := flag.NewFlagSet("ping", flag.ExitOnError)
+	asJSON := fs.Bool("json", false, "输出 JSON")
+	_ = fs.Parse(args)
+
+	c := dial()
+	defer c.Close()
+	resp, err := c.Do(protocol.Request{Kind: protocol.KindPing})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "错误:", err)
+		os.Exit(1)
+	}
+	emit(resp, *asJSON, resp.Message)
+}
+
+// runList 列出所有实例
+func runList(args []string) {
+	fs := flag.NewFlagSet("list", flag.ExitOnError)
+	asJSON := fs.Bool("json", false, "输出 JSON")
+	_ = fs.Parse(args)
+
+	c := dial()
+	defer c.Close()
+	resp, err := c.Do(protocol.Request{Kind: protocol.KindList})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "错误:", err)
+		os.Exit(1)
+	}
+	if *asJSON {
+		data, _ := json.Marshal(resp)
+		fmt.Println(string(data))
+		return
+	}
+	if !resp.OK {
+		fmt.Fprintln(os.Stderr, "失败:", resp.Error)
+		os.Exit(1)
+	}
+	if len(resp.List) == 0 {
+		fmt.Println("(无实例)")
+		return
+	}
+	fmt.Printf("%-20s %-8s %-8s %-8s %s\n", "名称", "运行", "PID", "退出码", "命令")
+	for _, st := range resp.List {
+		running := "否"
+		if st.Running {
+			running = "是"
+		}
+		fmt.Printf("%-20s %-8s %-8d %-8d %s\n", st.Name, running, st.PID, st.ExitCode, st.Command)
+	}
+}
+
+// printState 打印单实例状态
+func printState(st protocol.InstanceState) {
+	running := "已停止"
+	if st.Running {
+		running = "运行中"
+	}
+	fmt.Printf("名称:     %s\n", st.Name)
+	fmt.Printf("状态:     %s\n", running)
+	fmt.Printf("PID:      %d\n", st.PID)
+	fmt.Printf("退出码:   %d\n", st.ExitCode)
+	fmt.Printf("目录:     %s\n", st.Dir)
+	fmt.Printf("命令:     %s\n", st.Command)
+	fmt.Printf("自动启动: %v\n", st.Autostart)
+	if st.StartedAt != "" {
+		fmt.Printf("启动时间: %s\n", st.StartedAt)
+	}
+	if st.CreatedAt != "" {
+		fmt.Printf("创建时间: %s\n", st.CreatedAt)
+	}
+}
+
+// runLogs 拉取或跟随日志
+func runLogs(args []string) {
+	fs := flag.NewFlagSet("logs", flag.ExitOnError)
+	name := fs.String("name", "", "实例名")
+	tail := fs.Int("tail", 100, "返回最后 N 行")
+	follow := fs.Bool("follow", false, "持续跟随")
+	asJSON := fs.Bool("json", false, "输出 JSON(非 follow 模式)")
+	_ = fs.Parse(args)
+
+	if *name == "" {
+		fmt.Fprintln(os.Stderr, "错误: --name 为必填")
+		os.Exit(1)
+	}
+	c := dial()
+	defer c.Close()
+
+	if *follow {
+		err := c.FollowLogs(*name, *tail, func(line string) {
+			fmt.Println(line)
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "错误:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	resp, err := c.Do(protocol.Request{Kind: protocol.KindLogs, Name: *name, Tail: *tail})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "错误:", err)
+		os.Exit(1)
+	}
+	if *asJSON {
+		data, _ := json.Marshal(resp)
+		fmt.Println(string(data))
+		if !resp.OK {
+			os.Exit(1)
+		}
+		return
+	}
+	if !resp.OK {
+		fmt.Fprintln(os.Stderr, "失败:", resp.Error)
+		os.Exit(1)
+	}
+	for _, l := range resp.Lines {
+		fmt.Println(l)
+	}
+}
+
+// runSend 向实例 stdin 写入一行命令
+func runSend(args []string) {
+	fs := flag.NewFlagSet("send", flag.ExitOnError)
+	name := fs.String("name", "", "实例名")
+	command := fs.String("command", "", "要写入 stdin 的命令")
+	asJSON := fs.Bool("json", false, "输出 JSON")
+	_ = fs.Parse(args)
+
+	if *name == "" || *command == "" {
+		fmt.Fprintln(os.Stderr, "错误: --name / --command 均为必填")
+		os.Exit(1)
+	}
+	c := dial()
+	defer c.Close()
+	resp, err := c.Do(protocol.Request{Kind: protocol.KindSend, Name: *name, Command: *command})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "错误:", err)
+		os.Exit(1)
+	}
+	emit(resp, *asJSON, "")
+}
