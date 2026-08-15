@@ -74,10 +74,10 @@ func usage() {
   minimcsm daemon                            前台运行守护进程(通常由 systemd 托管)
   minimcsm install                           安装 systemd --user 服务并开机自启
   minimcsm uninstall                         卸载 systemd --user 服务
-  minimcsm create --name X --dir /path --command "..." [--autostart] [--autorestart]
-  minimcsm update --name X [--newname Y] --dir /path --command "..." --autostart=true|false --autorestart=true|false [--json]
+  minimcsm create --name X --dir /path --command "..." [--autostart] [--autorestart] [--stop-command "..."]
+  minimcsm update --name X [--newname Y] --dir /path --command "..." --autostart=true|false --autorestart=true|false [--stop-command "..."] [--json]
   minimcsm start   --name X
-  minimcsm stop    --name X
+  minimcsm stop    --name X [--force] [--stop-command "..."]
   minimcsm restart --name X
   minimcsm remove  --name X
   minimcsm status  --name X [--json]
@@ -85,6 +85,10 @@ func usage() {
   minimcsm logs    --name X [--tail N] [--follow]
   minimcsm send    --name X --command "say hello"
   minimcsm version
+
+stop 行为:  优雅停止会先发 --stop-command(空=默认 Ctrl+C)到 stdin,
+           等待 5s 未退出则 SIGTERM 进程组,再 5s 未退出则递归 SIGKILL 所有后代。
+           --force 跳过优雅期直接 SIGKILL 进程组(忽略后代)。
 
 面向 CyanSSH 的命令支持 --json 输出机器可解析结果。
 `)
@@ -137,6 +141,7 @@ func runCreate(args []string) {
 	command := fs.String("command", "", "启动命令行")
 	autostart := fs.Bool("autostart", false, "守护进程启动时自动拉起")
 	autoRestart := fs.Bool("autorestart", false, "进程退出后自动重启(用户主动停止除外)")
+	stopCmd := fs.String("stop-command", "", "自定义停止指令(空=默认 ^C,可通过 stdin 触发优雅退出)")
 	asJSON := fs.Bool("json", false, "输出 JSON")
 	_ = fs.Parse(args)
 
@@ -149,6 +154,7 @@ func runCreate(args []string) {
 	resp, err := c.Do(protocol.Request{
 		Kind: protocol.KindCreate, Name: *name, Dir: *dir,
 		Command: *command, Autostart: *autostart, AutoRestart: *autoRestart,
+		StopCommand: *stopCmd,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "错误:", err)
@@ -166,6 +172,7 @@ func runUpdate(args []string) {
 	command := fs.String("command", "", "启动命令行")
 	autostart := fs.Bool("autostart", false, "守护进程启动时自动拉起")
 	autoRestart := fs.Bool("autorestart", false, "进程退出后自动重启(用户主动停止除外)")
+	stopCmd := fs.String("stop-command", "", "自定义停止指令(空=默认 ^C,可通过 stdin 触发优雅退出)")
 	asJSON := fs.Bool("json", false, "输出 JSON")
 	_ = fs.Parse(args)
 
@@ -178,6 +185,7 @@ func runUpdate(args []string) {
 	resp, err := c.Do(protocol.Request{
 		Kind: protocol.KindUpdate, Name: *name, NewName: *newName,
 		Dir: *dir, Command: *command, Autostart: *autostart, AutoRestart: *autoRestart,
+		StopCommand: *stopCmd,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "错误:", err)
@@ -187,19 +195,38 @@ func runUpdate(args []string) {
 }
 
 // runSimple 处理 start/stop/restart/remove/status(仅需 --name)
+// stop 子命令额外支持 --force 与 --stop-command,其他子命令忽略。
 func runSimple(kind string, args []string) {
 	fs := flag.NewFlagSet(kind, flag.ExitOnError)
 	name := fs.String("name", "", "实例名")
 	asJSON := fs.Bool("json", false, "输出 JSON")
+	// 仅 stop 注册 --force / --stop-command,避免其他子命令误解析这些 flag 而报错退出
+	var (
+		force    *bool
+		stopCmd  *string
+	)
+	if kind == protocol.KindStop {
+		force = fs.Bool("force", false, "强制停止:直接 SIGKILL 进程组,跳过优雅期")
+		stopCmd = fs.String("stop-command", "", "本次停止使用的指令(空=用实例配置的 stopCommand)")
+	}
 	_ = fs.Parse(args)
 
 	if *name == "" {
 		fmt.Fprintln(os.Stderr, "错误: --name 为必填")
 		os.Exit(1)
 	}
+	req := protocol.Request{Kind: kind, Name: *name}
+	if kind == protocol.KindStop {
+		if force != nil {
+			req.Force = *force
+		}
+		if stopCmd != nil {
+			req.StopCommand = *stopCmd
+		}
+	}
 	c := dial()
 	defer c.Close()
-	resp, err := c.Do(protocol.Request{Kind: kind, Name: *name})
+	resp, err := c.Do(req)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "错误:", err)
 		os.Exit(1)
@@ -279,6 +306,9 @@ func printState(st protocol.InstanceState) {
 	fmt.Printf("命令:     %s\n", st.Command)
 	fmt.Printf("自动启动: %v\n", st.Autostart)
 	fmt.Printf("自动重启: %v\n", st.AutoRestart)
+	if st.StopCommand != "" {
+		fmt.Printf("停止指令: %s\n", st.StopCommand)
+	}
 	if st.StartedAt != "" {
 		fmt.Printf("启动时间: %s\n", st.StartedAt)
 	}

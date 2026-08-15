@@ -117,13 +117,13 @@ func dispatch(sup *Supervisor, req protocol.Request) protocol.Response {
 		return protocol.Response{OK: true, List: sup.List()}
 
 	case protocol.KindCreate:
-		if err := sup.Create(req.Name, req.Dir, req.Command, req.Autostart, req.AutoRestart); err != nil {
+		if err := sup.Create(req.Name, req.Dir, req.Command, req.Autostart, req.AutoRestart, req.StopCommand); err != nil {
 			return protocol.Response{OK: false, Error: err.Error()}
 		}
 		return protocol.Response{OK: true, Message: fmt.Sprintf("实例 %q 已创建", req.Name)}
 
 	case protocol.KindUpdate:
-		if err := sup.Update(req.Name, req.NewName, req.Dir, req.Command, req.Autostart, req.AutoRestart); err != nil {
+		if err := sup.Update(req.Name, req.NewName, req.Dir, req.Command, req.Autostart, req.AutoRestart, req.StopCommand); err != nil {
 			return protocol.Response{OK: false, Error: err.Error()}
 		}
 		// 查询更新后最终名的状态(重命名时用 newName,否则用 name)
@@ -148,7 +148,14 @@ func dispatch(sup *Supervisor, req protocol.Request) protocol.Response {
 		return protocol.Response{OK: true, Message: fmt.Sprintf("实例 %q 已启动", req.Name), Instance: &st}
 
 	case protocol.KindStop:
-		if err := sup.Stop(req.Name); err != nil {
+		// 解析有效 stopCommand:request.StopCommand 优先(CLI 一次性覆盖),否则用 store 中的实例配置,否则空(=默认 ^C)
+		effectiveCmd := req.StopCommand
+		if effectiveCmd == "" {
+			if inst, ok := sup.store.Get(req.Name); ok {
+				effectiveCmd = inst.StopCommand
+			}
+		}
+		if err := sup.Stop(req.Name, req.Force, effectiveCmd); err != nil {
 			return protocol.Response{OK: false, Error: err.Error()}
 		}
 		return protocol.Response{OK: true, Message: fmt.Sprintf("实例 %q 已停止", req.Name)}

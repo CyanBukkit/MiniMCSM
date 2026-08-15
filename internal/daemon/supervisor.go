@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -31,8 +32,13 @@ import (
 // ringSize 每个实例内存中保留的最近日志行数
 const ringSize = 1000
 
-// stopTimeout SIGTERM 后等待进程自行退出的时间，超时则 SIGKILL
-const stopTimeout = 5 * time.Second
+// 停止流程各阶段超时(配合 done channel 同步 reap 完成清理)。
+// 总最长阻塞约 stopCmdTimeout + stopTimeout + sigkillWait = 12s。
+const (
+	stopTimeout    = 5 * time.Second // SIGTERM 后等待进程自行退出的时间
+	stopCmdTimeout = 5 * time.Second // StopCommand(stdin) 等待
+	sigkillWait    = 2 * time.Second // SIGKILL 后最多等 reap 完成的时间
+)
 
 // 自动重启 crash-loop 保护:滑动窗口内自动重启次数超过阈值则暂停自动重启,
 // 避免"启动即崩"的进程被无限疯狂拉起拖垮机器。用户手动 start/restart 不受此限。
@@ -41,6 +47,58 @@ const (
 	restartMaxInWin = 5                // 窗口内最多自动重启次数
 	restartDelay    = 1 * time.Second  // 每次自动重启前的短暂延迟(给端口释放等留时间)
 )
+
+// readChildrenFromProc 读 /proc/<pid>/task/<pid>/children 拿直接子进程 PID 列表。
+// 该文件由内核维护,无需 ptrace;同用户可读(daemon 与被监管进程同 uid)。
+// 进程已退出或权限不足时返回 nil(调用方应回退到仅杀进程组)。
+func readChildrenFromProc(pid int) []int {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/children", pid, pid))
+	if err != nil {
+		return nil
+	}
+	fields := strings.Fields(string(data))
+	out := make([]int, 0, len(fields))
+	for _, f := range fields {
+		if n, e := strconv.Atoi(f); e == nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// descendantPIDs 递归收集 pid 的全部后代 PID(含 pid 自身),BFS 防重复。
+// 解决"sh -c 包裹 + 子进程 setsid/脱离进程组"导致孙子进程逃逸问题。
+func descendantPIDs(pid int) []int {
+	if pid <= 0 {
+		return nil
+	}
+	seen := map[int]bool{pid: true}
+	queue := []int{pid}
+	out := []int{pid}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, c := range readChildrenFromProc(cur) {
+			if !seen[c] {
+				seen[c] = true
+				out = append(out, c)
+				queue = append(queue, c)
+			}
+		}
+	}
+	return out
+}
+
+// alivePIDs 过滤掉已退出(ESRCH)的 PID,只返回仍存活者(用 signal 0 探测,不真发信号)。
+func alivePIDs(pids []int) []int {
+	out := make([]int, 0, len(pids))
+	for _, p := range pids {
+		if err := syscall.Kill(p, syscall.Signal(0)); err == nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
 
 // managedProc 描述一个正在被监管(可能未运行)的进程实例
 type managedProc struct {
@@ -56,6 +114,11 @@ type managedProc struct {
 	pid       int
 	exitCode  int
 	startedAt time.Time
+
+	// done 在 reap 完成 cmd.Wait() 后关闭,Stop 等待其关闭以保证返回时
+	// reap 已清理运行态(running=false / stdin 已 close / cmd 已 nil)。
+	// 每次 Start 重新 make(避免重用已关闭的 channel)。
+	done chan struct{}
 
 	// userStopping 标记"本次退出是用户主动触发的"(Stop/Restart/Remove/StopAll 在杀进程前置位)。
 	// reap 据此决定是否自动重启:仅当【非】用户主动停止时才可能自动重启。
@@ -172,7 +235,7 @@ func (s *Supervisor) proc(name string) *managedProc {
 }
 
 // Create 创建实例(仅登记配置,不启动)
-func (s *Supervisor) Create(name, dir, command string, autostart, autoRestart bool) error {
+func (s *Supervisor) Create(name, dir, command string, autostart, autoRestart bool, stopCommand string) error {
 	if err := config.ValidateName(name); err != nil {
 		return err
 	}
@@ -188,14 +251,15 @@ func (s *Supervisor) Create(name, dir, command string, autostart, autoRestart bo
 		Command:     command,
 		Autostart:   autostart,
 		AutoRestart: autoRestart,
+		StopCommand: stopCommand,
 	}
 	return s.store.Add(inst)
 }
 
 // Update 更新实例配置(可选重命名)。
-// dir/command/autostart/autoRestart 为编辑后的完整新值,只更新存储的配置,下次 start 时生效,不动当前运行的进程。
+// dir/command/autostart/autoRestart/stopCommand 为编辑后的完整新值,只更新存储的配置,下次 start 时生效,不动当前运行的进程。
 // 重命名(newName 非空且 != name)要求实例已停止;若正在运行则返回错误。
-func (s *Supervisor) Update(name, newName, dir, command string, autostart, autoRestart bool) error {
+func (s *Supervisor) Update(name, newName, dir, command string, autostart, autoRestart bool, stopCommand string) error {
 	if _, ok := s.store.Get(name); !ok {
 		return fmt.Errorf("实例 %q 不存在", name)
 	}
@@ -219,7 +283,7 @@ func (s *Supervisor) Update(name, newName, dir, command string, autostart, autoR
 	}
 
 	// 先落库(仍持 Supervisor 锁,保证与 procs map 迁移的原子性)
-	if err := s.store.Update(name, newName, dir, command, autostart, autoRestart); err != nil {
+	if err := s.store.Update(name, newName, dir, command, autostart, autoRestart, stopCommand); err != nil {
 		s.mu.Unlock()
 		return err
 	}
@@ -240,7 +304,7 @@ func (s *Supervisor) Remove(name string) error {
 	if _, ok := s.store.Get(name); !ok {
 		return fmt.Errorf("实例 %q 不存在", name)
 	}
-	_ = s.Stop(name) // 停止失败(如本就未运行)忽略
+	_ = s.Stop(name, false, "") // 优雅停止;失败(如本就未运行)忽略
 	s.mu.Lock()
 	delete(s.procs, name)
 	s.mu.Unlock()
@@ -324,6 +388,9 @@ func (s *Supervisor) Start(name string) error {
 	p.startedAt = time.Now()
 	// 新一轮运行开始:清除"用户主动停止"标记,下一次退出的性质由本轮实际情况决定。
 	p.userStopping = false
+	// 本轮运行的 reap 完成信号:Stop 等此 channel 关闭以保证返回时 running=false。
+	// 每次 Start 都重新 make,避免重用上次已关闭的 channel 导致 panic。
+	p.done = make(chan struct{})
 
 	// 打开(追加)磁盘日志文件
 	logPath := filepath.Join(config.LogDir(), name+".log")
@@ -372,9 +439,16 @@ func (s *Supervisor) reap(p *managedProc, cmd *exec.Cmd, logFile *os.File) {
 	p.ptmx = nil
 	p.cmd = nil
 	userStopped := p.userStopping
+	done := p.done
 	p.mu.Unlock()
 	if logFile != nil {
 		_ = logFile.Close()
+	}
+
+	// 通知 Stop 等待者:reap 已清理完毕(running=false / stdin 已 close / cmd 已 nil)。
+	// 必须放在自动重启决策之前:即便后面选择自动重启,本轮"已退"的事实已成立。
+	if done != nil {
+		close(done)
 	}
 
 	// ===== 自动重启决策 =====
@@ -427,8 +501,11 @@ func (s *Supervisor) reap(p *managedProc, cmd *exec.Cmd, logFile *os.File) {
 	}
 }
 
-// Stop 停止实例:向进程组发 SIGTERM,超时未退再 SIGKILL
-func (s *Supervisor) Stop(name string) error {
+// Stop 停止实例。force=true 直接 SIGKILL 进程组跳过优雅期;
+// force=false 时按 stopCmdTimeout → SIGTERM(stopTimeout) → 递归 SIGKILL 后代(sigkillWait) 的顺序优雅停止。
+// 关键:不再轮询 p.running,而是等 reap 关闭 done channel,保证返回时 reap 已清理完毕。
+// stopCommand:空=默认 ^C(\x03)发到 stdin,否则发送 stopCommand+"\n";非 stop 路径忽略。
+func (s *Supervisor) Stop(name string, force bool, stopCommand string) error {
 	p := s.proc(name)
 	p.mu.Lock()
 	if !p.running || p.cmd == nil || p.cmd.Process == nil {
@@ -439,25 +516,71 @@ func (s *Supervisor) Stop(name string) error {
 	// Restart/Remove/StopAll 均经本函数,故一并继承该保护。
 	p.userStopping = true
 	pid := p.pid
+	// 若已 done channel 存在(本轮运行中),取一份供后续等待;Start 已 make。
+	done := p.done
 	p.mu.Unlock()
 
-	// Setpgid/Setsid 后子进程 PGID == PID,向 -pid 发信号即作用于整个进程组
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
-
-	// 轮询等待退出
-	deadline := time.Now().Add(stopTimeout)
-	for time.Now().Before(deadline) {
-		p.mu.Lock()
-		running := p.running
-		p.mu.Unlock()
-		if !running {
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
+	// 默认 StopCommand:发 ^C(单字节)到子进程 stdin。
+	// 否则把用户配置的 stopCommand+"\n" 一并写入。
+	if stopCommand == "" {
+		stopCommand = "\x03"
 	}
-	// 超时:强杀整个进程组
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	// 注意:仅 force=false 时才尝试发 stdin 优雅提示;force=true 用户已放弃清理。
+	if !force {
+		p.mu.Lock()
+		if p.running && p.stdin != nil {
+			if stopCommand == "\x03" {
+				_, _ = p.stdin.Write([]byte("\x03"))
+			} else {
+				_, _ = io.WriteString(p.stdin, stopCommand+"\n")
+			}
+		}
+		p.mu.Unlock()
+
+		// 等待 StopCommand 生效(应用进程收到输入并自行退出)
+		if !waitDone(done, stopCmdTimeout) {
+			// StopCommand 未在 stopCmdTimeout 内让进程退出 → 升级到 SIGTERM 进程组
+			_ = syscall.Kill(-pid, syscall.SIGTERM)
+			// 等待 SIGTERM 生效
+			if !waitDone(done, stopTimeout) {
+				// 仍然未退出 → 递归 SIGKILL 全部后代(解决 sh 包裹下孙子逃逸)
+				killDescendants(pid)
+				if !waitDone(done, sigkillWait) {
+					return fmt.Errorf("实例 %q 停止超时(reap 未在 %s 内完成)", name, sigkillWait)
+				}
+			}
+		}
+	} else {
+		// force=true:跳过 StopCommand/SIGTERM,直接杀进程组(Setsid/Setpgid 下 PGID==PID)。
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		if !waitDone(done, sigkillWait) {
+			return fmt.Errorf("实例 %q 强制停止超时(reap 未在 %s 内完成)", name, sigkillWait)
+		}
+	}
+
 	return nil
+}
+
+// waitDone 等 done channel 关闭或超时。返回 true 表示 reap 已完成,无需超时错误。
+func waitDone(done <-chan struct{}, timeout time.Duration) bool {
+	if done == nil {
+		return true
+	}
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
+// killDescendants 递归 SIGKILL pid 的全部后代(包括自身,且只对仍存活的进程发信号)。
+// 用于 Stop 优雅超时后的兜底清理:sh -c 包裹下 sh 可能已退出但其孙子(setsid)仍存活的场景。
+func killDescendants(pid int) {
+	alive := alivePIDs(descendantPIDs(pid))
+	for _, p := range alive {
+		_ = syscall.Kill(p, syscall.SIGKILL)
+	}
 }
 
 // Restart 重启实例
@@ -465,7 +588,7 @@ func (s *Supervisor) Restart(name string) error {
 	if _, ok := s.store.Get(name); !ok {
 		return fmt.Errorf("实例 %q 不存在", name)
 	}
-	_ = s.Stop(name)
+	_ = s.Stop(name, false, "") // 优雅停止,使用默认 ^C
 	// 稍等确保回收 goroutine 已把 running 置回 false
 	for i := 0; i < 20; i++ {
 		p := s.proc(name)
@@ -500,6 +623,7 @@ func (s *Supervisor) stateOf(inst *config.Instance) protocol.InstanceState {
 		Command:     inst.Command,
 		Autostart:   inst.Autostart,
 		AutoRestart: inst.AutoRestart,
+		StopCommand: inst.StopCommand,
 		CreatedAt:   inst.CreatedAt,
 	}
 	s.mu.Lock()
@@ -588,7 +712,7 @@ func (s *Supervisor) StartAutostart() {
 func (s *Supervisor) StopAll() {
 	for _, st := range s.List() {
 		if st.Running {
-			_ = s.Stop(st.Name)
+			_ = s.Stop(st.Name, false, "")
 		}
 	}
 }
