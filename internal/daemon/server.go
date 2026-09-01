@@ -161,7 +161,14 @@ func dispatch(sup *Supervisor, req protocol.Request) protocol.Response {
 		return protocol.Response{OK: true, Message: fmt.Sprintf("实例 %q 已停止", req.Name)}
 
 	case protocol.KindRestart:
-		if err := sup.Restart(req.Name); err != nil {
+		// 与 stop 一致：请求中的一次性停止指令优先，否则使用实例配置。
+		effectiveCmd := req.StopCommand
+		if effectiveCmd == "" {
+			if inst, ok := sup.store.Get(req.Name); ok {
+				effectiveCmd = inst.StopCommand
+			}
+		}
+		if err := sup.Restart(req.Name, req.Force, effectiveCmd); err != nil {
 			return protocol.Response{OK: false, Error: err.Error()}
 		}
 		st, _ := sup.Status(req.Name)

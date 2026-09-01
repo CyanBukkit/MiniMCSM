@@ -78,7 +78,7 @@ func usage() {
   minimcsm update --name X [--newname Y] --dir /path --command "..." --autostart=true|false --autorestart=true|false [--stop-command "..."] [--json]
   minimcsm start   --name X
   minimcsm stop    --name X [--force] [--stop-command "..."]
-  minimcsm restart --name X
+  minimcsm restart --name X [--force] [--stop-command "..."]
   minimcsm remove  --name X
   minimcsm status  --name X [--json]
   minimcsm list    [--json]
@@ -194,18 +194,17 @@ func runUpdate(args []string) {
 	emit(resp, *asJSON, "")
 }
 
-// runSimple 处理 start/stop/restart/remove/status(仅需 --name)
-// stop 子命令额外支持 --force 与 --stop-command,其他子命令忽略。
+// runSimple 处理 start/stop/restart/remove/status(仅需 --name)。
+// stop/restart 子命令额外支持 --force 与 --stop-command,确保停止语义完整传到 daemon。
 func runSimple(kind string, args []string) {
 	fs := flag.NewFlagSet(kind, flag.ExitOnError)
 	name := fs.String("name", "", "实例名")
 	asJSON := fs.Bool("json", false, "输出 JSON")
-	// 仅 stop 注册 --force / --stop-command,避免其他子命令误解析这些 flag 而报错退出
 	var (
-		force    *bool
-		stopCmd  *string
+		force   *bool
+		stopCmd *string
 	)
-	if kind == protocol.KindStop {
+	if kind == protocol.KindStop || kind == protocol.KindRestart {
 		force = fs.Bool("force", false, "强制停止:直接 SIGKILL 进程组,跳过优雅期")
 		stopCmd = fs.String("stop-command", "", "本次停止使用的指令(空=用实例配置的 stopCommand)")
 	}
@@ -216,13 +215,11 @@ func runSimple(kind string, args []string) {
 		os.Exit(1)
 	}
 	req := protocol.Request{Kind: kind, Name: *name}
-	if kind == protocol.KindStop {
-		if force != nil {
-			req.Force = *force
-		}
-		if stopCmd != nil {
-			req.StopCommand = *stopCmd
-		}
+	if force != nil {
+		req.Force = *force
+	}
+	if stopCmd != nil {
+		req.StopCommand = *stopCmd
 	}
 	c := dial()
 	defer c.Close()

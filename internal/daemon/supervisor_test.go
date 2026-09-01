@@ -147,50 +147,41 @@ func TestStopCommandSendsStdin(t *testing.T) {
 	}
 }
 
-// TestRecursiveKillSurvivesForkedGrandchild:命令 sh -c 'sleep 100 &',Stop(force=false)
-// 走完整超时链后,grandchild sleep 也应被 SIGKILL。
-func TestRecursiveKillSurvivesForkedGrandchild(t *testing.T) {
+// TestGracefulStopTimeoutKeepsProcessRunning:正常停服指令未让进程退出时，
+// 优雅关闭只返回超时错误，不得升级为 SIGTERM 或 SIGKILL。
+func TestGracefulStopTimeoutKeepsProcessRunning(t *testing.T) {
 	sup, _ := newTestSupervisor(t)
-	const name = "grandchild-test"
-	// sh 启动后立即 fork 一个 sleep 进入后台,然后 sh 自身进入 read 等输入。
-	// Stop 默认 ^C 到 stdin → sh 不响应(它没在读) → 5s 后 SIGTERM → sh 退出但
-	// sleep 已脱离进程组 → 必须靠 descendantPIDs + SIGKILL 兜底。
-	cmd := `sh -c 'sleep 100 & exec cat'`
-	if err := sup.Create(name, t.TempDir(), cmd, false, false, ""); err != nil {
+	const name = "graceful-timeout-test"
+	if err := sup.Create(name, t.TempDir(), sleepCmd(30), false, false, ""); err != nil {
 		t.Fatalf("Create 失败: %v", err)
 	}
 	if err := sup.Start(name); err != nil {
 		t.Fatalf("Start 失败: %v", err)
 	}
 	p := sup.proc(name)
+	pid := p.pid
 
-	// 等 forked grandchild 出现(轮询 /proc/<pid>/task/<pid>/children)
-	grandchild := -1
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		kids := readChildrenFromProc(p.pid)
-		if len(kids) > 0 {
-			grandchild = kids[0]
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
+	start := time.Now()
+	err := sup.Stop(name, false, "stop")
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "优雅停止超时") {
+		t.Fatalf("优雅关闭应返回明确的超时错误,实际: %v", err)
 	}
-	if grandchild <= 0 {
-		t.Skipf("未能观察到 grandchild(pid=%d 的子进程),可能环境不支持 fork-and-survive", p.pid)
+	if elapsed < stopCmdTimeout {
+		t.Fatalf("优雅关闭不应在等待期结束前返回,实际 %v", elapsed)
 	}
-	if !waitAlive(grandchild, 100*time.Millisecond) {
-		t.Skipf("grandchild %d 未存活", grandchild)
+	if !waitAlive(pid, 200*time.Millisecond) {
+		t.Fatal("优雅关闭超时后进程不应被终止")
 	}
-
-	// force=false:走 stopCmdTimeout(5s) + stopTimeout(5s) + sigkillWait(2s)=12s
-	// 实际会更短:5s 后 SIGTERM 进程组时 sh 已死,但 grandchild 仍存,
-	// 必须靠 descendantPIDs 兜底。给 15s 充裕。
-	if err := sup.Stop(name, false, ""); err != nil {
-		t.Fatalf("Stop(force=false) 失败: %v", err)
+	p.mu.Lock()
+	running := p.running
+	p.mu.Unlock()
+	if !running {
+		t.Fatal("优雅关闭超时后实例应保持运行态")
 	}
 
-	if waitAlive(grandchild, 1*time.Second) {
-		t.Fatalf("grandchild %d 在 graceful Stop 后仍存活(应为 SIGKILL)", grandchild)
+	if err := sup.Stop(name, true, ""); err != nil {
+		t.Fatalf("测试清理的强制关闭失败: %v", err)
 	}
 }
 

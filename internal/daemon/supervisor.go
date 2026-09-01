@@ -32,12 +32,10 @@ import (
 // ringSize 每个实例内存中保留的最近日志行数
 const ringSize = 1000
 
-// 停止流程各阶段超时(配合 done channel 同步 reap 完成清理)。
-// 总最长阻塞约 stopCmdTimeout + stopTimeout + sigkillWait = 12s。
+// 停止流程超时(配合 done channel 同步 reap 完成清理)。
 const (
-	stopTimeout    = 5 * time.Second // SIGTERM 后等待进程自行退出的时间
-	stopCmdTimeout = 5 * time.Second // StopCommand(stdin) 等待
-	sigkillWait    = 2 * time.Second // SIGKILL 后最多等 reap 完成的时间
+	stopCmdTimeout = 5 * time.Second // 正常停服指令发送后等待进程自行退出
+	sigkillWait    = 2 * time.Second // 强制关闭后最多等待 reap 完成
 )
 
 // 自动重启 crash-loop 保护:滑动窗口内自动重启次数超过阈值则暂停自动重启,
@@ -501,9 +499,9 @@ func (s *Supervisor) reap(p *managedProc, cmd *exec.Cmd, logFile *os.File) {
 	}
 }
 
-// Stop 停止实例。force=true 直接 SIGKILL 进程组跳过优雅期;
-// force=false 时按 stopCmdTimeout → SIGTERM(stopTimeout) → 递归 SIGKILL 后代(sigkillWait) 的顺序优雅停止。
-// 关键:不再轮询 p.running,而是等 reap 关闭 done channel,保证返回时 reap 已清理完毕。
+// Stop 停止实例。force=true 直接 SIGKILL 进程组;
+// force=false 只发送正常停服指令并等待进程自行退出,超时后返回错误,绝不升级为终止信号。
+// 关键:不再轮询 p.running,而是等 reap 关闭 done channel,保证成功返回时 reap 已清理完毕。
 // stopCommand:空=默认 ^C(\x03)发到 stdin,否则发送 stopCommand+"\n";非 stop 路径忽略。
 func (s *Supervisor) Stop(name string, force bool, stopCommand string) error {
 	p := s.proc(name)
@@ -537,18 +535,17 @@ func (s *Supervisor) Stop(name string, force bool, stopCommand string) error {
 		}
 		p.mu.Unlock()
 
-		// 等待 StopCommand 生效(应用进程收到输入并自行退出)
+		// 等待 StopCommand 生效。优雅关闭绝不升级为 SIGTERM/SIGKILL，
+		// 超时后保留进程运行并明确报错，由用户自行选择是否强制关闭。
 		if !waitDone(done, stopCmdTimeout) {
-			// StopCommand 未在 stopCmdTimeout 内让进程退出 → 升级到 SIGTERM 进程组
-			_ = syscall.Kill(-pid, syscall.SIGTERM)
-			// 等待 SIGTERM 生效
-			if !waitDone(done, stopTimeout) {
-				// 仍然未退出 → 递归 SIGKILL 全部后代(解决 sh 包裹下孙子逃逸)
-				killDescendants(pid)
-				if !waitDone(done, sigkillWait) {
-					return fmt.Errorf("实例 %q 停止超时(reap 未在 %s 内完成)", name, sigkillWait)
-				}
+			// 进程仍在运行，本次用户停止操作已经结束。恢复自动重启判定状态，
+			// 避免它之后自然退出或崩溃时被错误地视为仍在执行用户主动停止。
+			p.mu.Lock()
+			if p.running {
+				p.userStopping = false
 			}
+			p.mu.Unlock()
+			return fmt.Errorf("实例 %q 优雅停止超时(正常停服指令发送后 %s 内未退出)，可改用强制关闭", name, stopCmdTimeout)
 		}
 	} else {
 		// force=true:跳过 StopCommand/SIGTERM,直接杀进程组(Setsid/Setpgid 下 PGID==PID)。
@@ -583,22 +580,13 @@ func killDescendants(pid int) {
 	}
 }
 
-// Restart 重启实例
-func (s *Supervisor) Restart(name string) error {
+// Restart 重启实例。只有停止成功后才启动，防止旧进程仍存活时继续拉起新进程。
+func (s *Supervisor) Restart(name string, force bool, stopCommand string) error {
 	if _, ok := s.store.Get(name); !ok {
 		return fmt.Errorf("实例 %q 不存在", name)
 	}
-	_ = s.Stop(name, false, "") // 优雅停止,使用默认 ^C
-	// 稍等确保回收 goroutine 已把 running 置回 false
-	for i := 0; i < 20; i++ {
-		p := s.proc(name)
-		p.mu.Lock()
-		running := p.running
-		p.mu.Unlock()
-		if !running {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
+	if err := s.Stop(name, force, stopCommand); err != nil {
+		return fmt.Errorf("停止实例 %q 失败: %w", name, err)
 	}
 	return s.Start(name)
 }
