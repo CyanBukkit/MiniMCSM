@@ -13,19 +13,23 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
+	"runtime"
+	"strings"
 
-	"github.com/cyanssh/minimcsm/internal/client"
-	"github.com/cyanssh/minimcsm/internal/config"
-	"github.com/cyanssh/minimcsm/internal/daemon"
-	"github.com/cyanssh/minimcsm/internal/protocol"
+	"gitee.com/cyanbukkit/minimcsm/internal/client"
+	"gitee.com/cyanbukkit/minimcsm/internal/config"
+	"gitee.com/cyanbukkit/minimcsm/internal/daemon"
+	"gitee.com/cyanbukkit/minimcsm/internal/protocol"
+	"gitee.com/cyanbukkit/minimcsm/internal/updater"
 )
 
 // Version 程序版本号（引用 protocol.Version 单一真相源，避免 CLI/daemon 版本漂移）
-const Version = protocol.Version
+var Version = protocol.Version
 
 func main() {
 	if len(os.Args) < 2 {
@@ -56,6 +60,8 @@ func main() {
 		runSend(args)
 	case "ping":
 		runPing(args)
+	case "self-update":
+		runSelfUpdate(args)
 	case "version", "-v", "--version":
 		fmt.Println("minimcsm " + Version)
 	case "help", "-h", "--help":
@@ -84,6 +90,7 @@ func usage() {
   minimcsm list    [--json]
   minimcsm logs    --name X [--tail N] [--follow]
   minimcsm send    --name X --command "say hello"
+  minimcsm self-update [--check] [--yes] [--json]   检查/执行自我升级(从 Gitee 拉取最新版本)
   minimcsm version
 
 stop 行为:  优雅停止会先发 --stop-command(空=默认 Ctrl+C)到 stdin,
@@ -251,6 +258,124 @@ func runPing(args []string) {
 		os.Exit(1)
 	}
 	emit(resp, *asJSON, resp.Message)
+}
+
+// runSelfUpdate 检查并执行自我升级(从 Gitee 拉取最新版本)
+func runSelfUpdate(args []string) {
+	fs := flag.NewFlagSet("self-update", flag.ExitOnError)
+	checkOnly := fs.Bool("check", false, "只检查是否有新版本,不执行升级")
+	assumeYes := fs.Bool("yes", false, "跳过交互确认,直接升级")
+	asJSON := fs.Bool("json", false, "输出 JSON(隐含非交互)")
+	_ = fs.Parse(args)
+
+	type jsonOut struct {
+		OK              bool   `json:"ok"`
+		Current         string `json:"current"`
+		Latest          string `json:"latest"`
+		UpdateAvailable bool   `json:"updateAvailable"`
+		Error           string `json:"error,omitempty"`
+	}
+	fail := func(err error) {
+		if *asJSON {
+			data, _ := json.Marshal(jsonOut{OK: false, Current: Version, Error: err.Error()})
+			fmt.Println(string(data))
+		} else {
+			fmt.Fprintln(os.Stderr, "错误:", err)
+		}
+		os.Exit(1)
+	}
+
+	manifestURL := updater.ManifestURL()
+	mf, err := updater.FetchManifest(manifestURL)
+	if err != nil {
+		fail(err)
+	}
+
+	cmp := updater.CompareVersion(Version, mf.Version)
+	updateAvailable := cmp < 0
+
+	if *checkOnly {
+		if *asJSON {
+			data, _ := json.Marshal(jsonOut{OK: true, Current: Version, Latest: mf.Version, UpdateAvailable: updateAvailable})
+			fmt.Println(string(data))
+			return
+		}
+		fmt.Printf("当前版本: %s\n最新版本: %s\n", Version, mf.Version)
+		if updateAvailable {
+			fmt.Println("有新版本可用。")
+		} else {
+			fmt.Println("已是最新版本。")
+		}
+		return
+	}
+
+	if !updateAvailable {
+		if *asJSON {
+			data, _ := json.Marshal(jsonOut{OK: true, Current: Version, Latest: mf.Version, UpdateAvailable: false})
+			fmt.Println(string(data))
+		} else {
+			fmt.Printf("已是最新版本(%s)。\n", Version)
+		}
+		return
+	}
+
+	// 交互确认(--json 隐含非交互;--yes 跳过)
+	if !*assumeYes && !*asJSON {
+		fmt.Printf("发现新版本: %s -> %s(发布于 %s),是否升级? [y/N] ", Version, mf.Version, mf.Published)
+		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		ans := strings.ToLower(strings.TrimSpace(line))
+		if ans != "y" && ans != "yes" {
+			fmt.Println("已取消升级。")
+			return
+		}
+	}
+
+	// 选择当前架构的二进制
+	arch := runtime.GOARCH
+	entry, ok := mf.Binaries["linux-"+arch]
+	if !ok {
+		fail(fmt.Errorf("版本清单中没有 linux-%s 的二进制", arch))
+	}
+
+	binURL := updater.BinaryURL(manifestURL, entry.File)
+	if !*asJSON {
+		fmt.Printf("正在下载 %s ...\n", binURL)
+	}
+	tmpPath, err := updater.DownloadAndVerify(binURL, entry.SHA256)
+	if err != nil {
+		fail(err)
+	}
+
+	if err := updater.ReplaceSelf(tmpPath); err != nil {
+		_ = os.Remove(tmpPath)
+		fail(err)
+	}
+	if !*asJSON {
+		fmt.Println("二进制已替换,正在重启守护进程...")
+	}
+
+	updater.RestartDaemon()
+
+	// ping 热拉起新 daemon 并验证版本
+	c, derr := client.Dial()
+	if derr != nil {
+		fail(fmt.Errorf("升级完成,但拉起新守护进程失败: %w", derr))
+	}
+	defer c.Close()
+	resp, derr := c.Do(protocol.Request{Kind: protocol.KindPing})
+	if derr != nil {
+		fail(fmt.Errorf("升级完成,但验证新守护进程失败: %w", derr))
+	}
+	if !resp.OK {
+		fail(fmt.Errorf("升级完成,但守护进程应答异常: %s", resp.Error))
+	}
+
+	if *asJSON {
+		data, _ := json.Marshal(jsonOut{OK: true, Current: Version, Latest: mf.Version, UpdateAvailable: true})
+		fmt.Println(string(data))
+	} else {
+		fmt.Printf("升级成功,守护进程已重启: %s\n", resp.Message)
+	}
 }
 
 // runList 列出所有实例

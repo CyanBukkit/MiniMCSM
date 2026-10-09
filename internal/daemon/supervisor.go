@@ -25,8 +25,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cyanssh/minimcsm/internal/config"
-	"github.com/cyanssh/minimcsm/internal/protocol"
+	"gitee.com/cyanbukkit/minimcsm/internal/config"
+	"gitee.com/cyanbukkit/minimcsm/internal/protocol"
 )
 
 // ringSize 每个实例内存中保留的最近日志行数

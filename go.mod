@@ -1,5 +1,5 @@
-module github.com/cyanssh/minimcsm
+module gitee.com/cyanbukkit/minimcsm
 
 go 1.24.0
 
-require golang.org/x/sys v0.38.0 // indirect
+require golang.org/x/sys v0.38.0

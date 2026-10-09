@@ -1,3 +1,5 @@
+//go:build linux
+
 /*
  * 项目名称：CyanSSH 连接平台 — MiniMCSM 后台进程管理器
  * 著作权人：大庆方韵网络信息科技有限公司  葛宝艳  张峰帆
@@ -7,8 +9,6 @@
  * 本程序受著作权法和国际公约保护，未经许可不得复制或分发
  * 功能: CLI 用的 Unix socket 客户端——连接守护进程(必要时自动拉起)、收发协议消息
  */
-
-//go:build linux
 
 package client
 
@@ -22,8 +22,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cyanssh/minimcsm/internal/config"
-	"github.com/cyanssh/minimcsm/internal/protocol"
+	"gitee.com/cyanbukkit/minimcsm/internal/config"
+	"gitee.com/cyanbukkit/minimcsm/internal/protocol"
 )
 
 // Client 是与守护进程的一次性连接封装

@@ -36,10 +36,11 @@ const ProtocolVersion = 1
 //	含 crash-loop 保护(60s 内超限则暂停自动重启)。
 //
 // 1.3.0: Stop 增加 force/stopCommand 参数。force=true 跳过优雅期直接 SIGKILL 进程组,
+//
 //	stopCommand 为空时默认发 ^C 到 stdin(可由 instance.StopCommand 字段配置覆盖)。
 //	优雅停止超时后通过 /proc/<pid>/task/<pid>/children 递归 SIGKILL 全部后代,
 //	解决 sh -c 包裹下孙子进程逃逸问题。
-const Version = "1.3.0"
+var Version = "1.3.0"
 
 // 请求类型
 const (
@@ -67,9 +68,9 @@ type Request struct {
 	// AutoRestart 无 omitempty:false 也必须显式传输,否则 update 关闭该开关时会因字段被省略而无法生效。
 	AutoRestart bool   `json:"autoRestart"`
 	StopCommand string `json:"stopCommand,omitempty"` // stop/create/update: 自定义停止指令(覆盖 instance.StopCommand)
-	Force       bool   `json:"force,omitempty"`        // stop:true=强制(SIGKILL 跳过优雅期)
-	Tail        int    `json:"tail,omitempty"`         // logs: 返回最后 N 行
-	Follow      bool   `json:"follow,omitempty"`       // logs: 是否持续跟随
+	Force       bool   `json:"force,omitempty"`       // stop:true=强制(SIGKILL 跳过优雅期)
+	Tail        int    `json:"tail,omitempty"`        // logs: 返回最后 N 行
+	Follow      bool   `json:"follow,omitempty"`      // logs: 是否持续跟随
 }
 
 // InstanceState 描述一个被管理实例的运行状态

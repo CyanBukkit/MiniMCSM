@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cyanssh/minimcsm/internal/config"
+	"gitee.com/cyanbukkit/minimcsm/internal/config"
 )
 
 // newTestSupervisor 在临时目录创建 Store + Supervisor;调用方负责清理(t.TempDir 自动)。

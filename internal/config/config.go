@@ -22,10 +22,10 @@ import (
 // Instance 是一个被管理进程的持久化配置
 type Instance struct {
 	Name        string `json:"name"`
-	Dir         string `json:"dir"`         // 工作目录(绝对路径)
-	Command     string `json:"command"`     // 启动命令行(通过 sh -c 执行)
-	Autostart   bool   `json:"autostart"`   // 守护进程启动时是否自动拉起
-	AutoRestart bool   `json:"autoRestart"` // 进程退出后是否自动重启(用户主动 停止/重启/删除 除外)
+	Dir         string `json:"dir"`                   // 工作目录(绝对路径)
+	Command     string `json:"command"`               // 启动命令行(通过 sh -c 执行)
+	Autostart   bool   `json:"autostart"`             // 守护进程启动时是否自动拉起
+	AutoRestart bool   `json:"autoRestart"`           // 进程退出后是否自动重启(用户主动 停止/重启/删除 除外)
 	StopCommand string `json:"stopCommand,omitempty"` // 自定义停止指令(空=默认 ^C)
 	CreatedAt   string `json:"createdAt"`
 }

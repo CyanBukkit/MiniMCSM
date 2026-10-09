@@ -1,3 +1,5 @@
+//go:build linux
+
 /*
  * 项目名称：CyanSSH 连接平台 — MiniMCSM 后台进程管理器
  * 著作权人：大庆方韵网络信息科技有限公司  葛宝艳  张峰帆
@@ -7,8 +9,6 @@
  * 本程序受著作权法和国际公约保护，未经许可不得复制或分发
  * 功能: systemd --user 服务的安装/卸载,纯用户态,失败仅提示绝不提权
  */
-
-//go:build linux
 
 package main
 

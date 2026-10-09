@@ -22,8 +22,8 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/cyanssh/minimcsm/internal/config"
-	"github.com/cyanssh/minimcsm/internal/protocol"
+	"gitee.com/cyanbukkit/minimcsm/internal/config"
+	"gitee.com/cyanbukkit/minimcsm/internal/protocol"
 )
 
 // Run 启动守护进程:监听 Unix socket 直到收到退出信号

@@ -1,3 +1,5 @@
+//go:build linux
+
 /*
  * 项目名称：CyanSSH 连接平台 — MiniMCSM 后台进程管理器
  * 著作权人：大庆方韵网络信息科技有限公司  葛宝艳  张峰帆
@@ -8,8 +10,6 @@
  * 功能: 伪终端(PTY)分配——给子进程一个真终端,使其 isatty() 为真从而输出 ANSI 颜色。
  *       daemon 持有 master(ptmx),子进程持有 slave(pts);二者天然形成"挂断即终止"关系。
  */
-
-//go:build linux
 
 package daemon
 
