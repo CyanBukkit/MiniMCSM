@@ -40,7 +40,10 @@ const ProtocolVersion = 1
 //	stopCommand 为空时默认发 ^C 到 stdin(可由 instance.StopCommand 字段配置覆盖)。
 //	优雅停止超时后通过 /proc/<pid>/task/<pid>/children 递归 SIGKILL 全部后代,
 //	解决 sh -c 包裹下孙子进程逃逸问题。
-var Version = "1.3.0"
+// 1.3.1: 新增 self-update 子命令(internal/updater)——从 Gitee 开源仓库拉取版本清单,
+//
+//	sha256 校验后原子替换二进制并自动重启 daemon,实现免 SSH 的自我升级通道。
+var Version = "1.3.1"
 
 // 请求类型
 const (
