@@ -199,7 +199,26 @@ log "安装完成: $INSTALLED_VER"
 log "安装位置: $TARGET"
 case ":$PATH:" in
   *":$MINIMCSM_BIN_DIR:"*) ;;
-  *) warn "$MINIMCSM_BIN_DIR 不在 PATH 中,请将其加入 PATH(如 ~/.bashrc)" ;;
+  *)
+    # 不在 PATH:自动写入 shell 配置文件(幂等,已写过则跳过),并给出当前会话立即可用的命令
+    EXPORT_LINE="export PATH=\"$MINIMCSM_BIN_DIR:\$PATH\""
+    RC_UPDATED=""
+    for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
+      # .bashrc 不存在则创建;.zshrc 仅在该文件已存在(说明用户在用 zsh)时追加
+      if [ -f "$rc" ] || [ "$rc" = "$HOME/.bashrc" ]; then
+        if ! grep -qF "$MINIMCSM_BIN_DIR" "$rc" 2>/dev/null; then
+          printf '\n# MiniMCSM: 将安装目录加入 PATH\n%s\n' "$EXPORT_LINE" >> "$rc"
+          RC_UPDATED="$RC_UPDATED $rc"
+        fi
+      fi
+    done
+    if [ -n "$RC_UPDATED" ]; then
+      log "已将 $MINIMCSM_BIN_DIR 写入 PATH 配置:$RC_UPDATED"
+      log "当前终端立即生效请执行: export PATH=\"$MINIMCSM_BIN_DIR:\$PATH\"  (或重新登录)"
+    else
+      warn "$MINIMCSM_BIN_DIR 不在 PATH 中,请将其加入 PATH(如 ~/.bashrc)"
+    fi
+    ;;
 esac
 log ""
 log "常用命令:"

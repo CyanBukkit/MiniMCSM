@@ -37,7 +37,7 @@ curl -fsSL https://gitee.com/cyanbukkit/MiniMCSM/raw/master/install.sh | bash
 wget -qO- https://gitee.com/cyanbukkit/MiniMCSM/raw/master/install.sh | bash
 ```
 
-脚本会自动识别 x86_64 / aarch64 架构，从本仓库 `dist/` 下载对应二进制并做 sha256 校验，安装到 `~/.local/bin/minimcsm`，并注册 `systemd --user` 服务（开机自启）。
+脚本会自动识别 x86_64 / aarch64 架构，从本仓库 `dist/` 下载对应二进制并做 sha256 校验，安装到 `~/.local/bin/minimcsm`，注册 `systemd --user` 服务（开机自启），并在安装目录不在 PATH 时自动写入 `~/.bashrc`（zsh 用户追加 `.zshrc`），当前终端执行提示的 `export` 命令或重新登录即可直接敲 `minimcsm`。
 
 ### 安装参数
 
