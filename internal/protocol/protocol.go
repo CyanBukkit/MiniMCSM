@@ -40,10 +40,13 @@ const ProtocolVersion = 1
 //	stopCommand 为空时默认发 ^C 到 stdin(可由 instance.StopCommand 字段配置覆盖)。
 //	优雅停止超时后通过 /proc/<pid>/task/<pid>/children 递归 SIGKILL 全部后代,
 //	解决 sh -c 包裹下孙子进程逃逸问题。
+//
 // 1.3.1: 新增 self-update 子命令(internal/updater)——从 Gitee 开源仓库拉取版本清单,
 //
 //	sha256 校验后原子替换二进制并自动重启 daemon,实现免 SSH 的自我升级通道。
-var Version = "1.3.1"
+//
+// 1.3.2: 批量 start/stop 支持自定义固定间隔，空值默认 90 秒；不预查运行状态。
+var Version = "1.3.2"
 
 // 请求类型
 const (
@@ -101,6 +104,15 @@ type Response struct {
 	List     []InstanceState `json:"list,omitempty"`
 	Lines    []string        `json:"lines,omitempty"`   // logs 非跟随模式：一次性返回的历史行
 	Version  string          `json:"version,omitempty"` // ping 响应携带 daemon 的运行版本(旧版 daemon 不带此字段,可据此判定过期)
+	Results  []BatchResult   `json:"results,omitempty"` // CLI 批量操作逐项结果
+}
+
+// BatchResult 描述一次批量操作中单个实例的结果。
+type BatchResult struct {
+	Name    string `json:"name"`
+	OK      bool   `json:"ok"`
+	Error   string `json:"error,omitempty"`
+	Message string `json:"message,omitempty"`
 }
 
 // LogLine 是 logs --follow 模式下持续推送的单行日志

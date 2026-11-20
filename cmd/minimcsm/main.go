@@ -20,6 +20,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"time"
 
 	"gitee.com/cyanbukkit/minimcsm/internal/client"
 	"gitee.com/cyanbukkit/minimcsm/internal/config"
@@ -84,6 +85,8 @@ func usage() {
   minimcsm update --name X [--newname Y] --dir /path --command "..." --autostart=true|false --autorestart=true|false [--stop-command "..."] [--json]
   minimcsm start   --name X
   minimcsm stop    --name X [--force] [--stop-command "..."]
+  minimcsm start   --names X,Y,Z [--interval 90] [--json]
+  minimcsm stop    --names X,Y,Z [--interval 90] [--force] [--stop-command "..."] [--json]
   minimcsm restart --name X [--force] [--stop-command "..."]
   minimcsm remove  --name X
   minimcsm status  --name X [--json]
@@ -93,9 +96,13 @@ func usage() {
   minimcsm self-update [--check] [--yes] [--json]   检查/执行自我升级(从 Gitee 拉取最新版本)
   minimcsm version
 
-stop 行为:  优雅停止会先发 --stop-command(空=默认 Ctrl+C)到 stdin,
-           等待 5s 未退出则 SIGTERM 进程组,再 5s 未退出则递归 SIGKILL 所有后代。
-           --force 跳过优雅期直接 SIGKILL 进程组(忽略后代)。
+批量行为:  按 --names 中的顺序依次操作，不预查目标运行状态。
+           当前操作返回后等待 --interval 秒再执行下一项；未填或空值默认90秒。
+           支持0秒，单项失败记录后继续，最后一项之后不等待。
+
+stop 行为:  优雅停止会先发 --stop-command(空=实例配置或默认 Ctrl+C)到 stdin,
+           等待5秒未退出则报错，保留进程，不自动升级为终止信号。
+           --force 跳过优雅期直接 SIGKILL 进程组。
 
 面向 CyanSSH 的命令支持 --json 输出机器可解析结果。
 `)
@@ -208,17 +215,31 @@ func runSimple(kind string, args []string) {
 	name := fs.String("name", "", "实例名")
 	asJSON := fs.Bool("json", false, "输出 JSON")
 	var (
-		force   *bool
-		stopCmd *string
+		force    *bool
+		stopCmd  *string
+		names    *string
+		interval *string
 	)
+	if kind == protocol.KindStart || kind == protocol.KindStop {
+		names = fs.String("names", "", "批量实例名，按逗号分隔的顺序执行(与 --name 互斥)")
+		interval = fs.String("interval", "", "批量操作间隔(整数秒)，空值默认90")
+	}
 	if kind == protocol.KindStop || kind == protocol.KindRestart {
 		force = fs.Bool("force", false, "强制停止:直接 SIGKILL 进程组,跳过优雅期")
 		stopCmd = fs.String("stop-command", "", "本次停止使用的指令(空=用实例配置的 stopCommand)")
 	}
 	_ = fs.Parse(args)
 
-	if *name == "" {
-		fmt.Fprintln(os.Stderr, "错误: --name 为必填")
+	if *name == "" && (names == nil || strings.TrimSpace(*names) == "") {
+		fmt.Fprintln(os.Stderr, "错误: 请填写 --name 或 start/stop 的 --names")
+		os.Exit(1)
+	}
+	if names != nil && *name != "" && strings.TrimSpace(*names) != "" {
+		fmt.Fprintln(os.Stderr, "错误: --name 与 --names 不能同时使用")
+		os.Exit(1)
+	}
+	if interval != nil && *name != "" && *interval != "" {
+		fmt.Fprintln(os.Stderr, "错误: --interval 仅用于 --names 批量操作")
 		os.Exit(1)
 	}
 	req := protocol.Request{Kind: kind, Name: *name}
@@ -227,6 +248,31 @@ func runSimple(kind string, args []string) {
 	}
 	if stopCmd != nil {
 		req.StopCommand = *stopCmd
+	}
+	if names != nil && strings.TrimSpace(*names) != "" {
+		queue, err := parseBatchNames(*names)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "错误:", err)
+			os.Exit(1)
+		}
+		delay, err := parseBatchInterval(*interval)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "错误:", err)
+			os.Exit(1)
+		}
+		resp := runBatchRequests(req, queue, delay, func(item protocol.Request) (*protocol.Response, error) {
+			if !*asJSON {
+				fmt.Printf("%s %s\n", kind, item.Name)
+			}
+			c, err := client.Dial()
+			if err != nil {
+				return nil, err
+			}
+			defer c.Close()
+			return c.Do(item)
+		}, time.Sleep)
+		emit(resp, *asJSON, "")
+		return
 	}
 	c := dial()
 	defer c.Close()
