@@ -63,6 +63,8 @@ func main() {
 		runPing(args)
 	case "self-update":
 		runSelfUpdate(args)
+	case "plan":
+		runPlan(args)
 	case "version", "-v", "--version":
 		fmt.Println("minimcsm " + Version)
 	case "help", "-h", "--help":
@@ -86,6 +88,10 @@ func usage() {
   minimcsm start   --name X
   minimcsm stop    --name X [--force] [--stop-command "..."]
   minimcsm start   --names X,Y,Z [--interval 90] [--json]
+  minimcsm plan save --name network --names BC,login,lobby,survival,bedwars [--interval 90] [--json]
+  minimcsm plan show|remove --name network [--json]
+  minimcsm plan list [--json]
+  minimcsm start   --plan network [--interval 90] [--json]
   minimcsm stop    --names X,Y,Z [--interval 90] [--force] [--stop-command "..."] [--json]
   minimcsm restart --name X [--force] [--stop-command "..."]
   minimcsm remove  --name X
@@ -93,12 +99,14 @@ func usage() {
   minimcsm list    [--json]
   minimcsm logs    --name X [--tail N] [--follow]
   minimcsm send    --name X --command "say hello"
-  minimcsm self-update [--check] [--yes] [--json]   检查/执行自我升级(从 Gitee 拉取最新版本)
+  minimcsm self-update [--source gitee|github] [--check] [--yes] [--json]
   minimcsm version
 
 批量行为:  按 --names 中的顺序依次操作，不预查目标运行状态。
            当前操作返回后等待 --interval 秒再执行下一项；未填或空值默认90秒。
            支持0秒，单项失败记录后继续，最后一项之后不等待。
+           --plan 使用本地保存的启动顺序和间隔，可用 --interval 临时覆盖间隔。
+           编排按请求顺序启动，不检测游戏服务是否已就绪；CLI 退出会中断后续启动。
 
 stop 行为:  优雅停止会先发 --stop-command(空=实例配置或默认 Ctrl+C)到 stdin,
            等待5秒未退出则报错，保留进程，不自动升级为终止信号。
@@ -219,7 +227,11 @@ func runSimple(kind string, args []string) {
 		stopCmd  *string
 		names    *string
 		interval *string
+		plan     string
 	)
+	if kind == protocol.KindStart {
+		fs.StringVar(&plan, "plan", "", "使用已保存的启动编排(与 --name/--names 互斥)")
+	}
 	if kind == protocol.KindStart || kind == protocol.KindStop {
 		names = fs.String("names", "", "批量实例名，按逗号分隔的顺序执行(与 --name 互斥)")
 		interval = fs.String("interval", "", "批量操作间隔(整数秒)，空值默认90")
@@ -230,12 +242,14 @@ func runSimple(kind string, args []string) {
 	}
 	_ = fs.Parse(args)
 
-	if *name == "" && (names == nil || strings.TrimSpace(*names) == "") {
-		fmt.Fprintln(os.Stderr, "错误: 请填写 --name 或 start/stop 的 --names")
-		os.Exit(1)
+	selectors := 0
+	for _, selected := range []bool{*name != "", names != nil && strings.TrimSpace(*names) != "", plan != ""} {
+		if selected {
+			selectors++
+		}
 	}
-	if names != nil && *name != "" && strings.TrimSpace(*names) != "" {
-		fmt.Fprintln(os.Stderr, "错误: --name 与 --names 不能同时使用")
+	if selectors != 1 {
+		fmt.Fprintln(os.Stderr, "错误: 请只选择一种目标: --name、start/stop 的 --names 或 start 的 --plan")
 		os.Exit(1)
 	}
 	if interval != nil && *name != "" && *interval != "" {
@@ -249,13 +263,23 @@ func runSimple(kind string, args []string) {
 	if stopCmd != nil {
 		req.StopCommand = *stopCmd
 	}
-	if names != nil && strings.TrimSpace(*names) != "" {
-		queue, err := parseBatchNames(*names)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "错误:", err)
-			os.Exit(1)
+	if plan != "" || (names != nil && strings.TrimSpace(*names) != "") {
+		var queue []string
+		var delay time.Duration
+		var err error
+		if plan != "" {
+			var p *config.StartupPlan
+			p, err = config.LoadPlan(plan)
+			if err == nil {
+				queue = p.Names
+				delay = time.Duration(p.Interval) * time.Second
+			}
+		} else {
+			queue, err = parseBatchNames(*names)
 		}
-		delay, err := parseBatchInterval(*interval)
+		if err == nil && (plan == "" || *interval != "") {
+			delay, err = parseBatchInterval(*interval)
+		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "错误:", err)
 			os.Exit(1)
@@ -306,12 +330,13 @@ func runPing(args []string) {
 	emit(resp, *asJSON, resp.Message)
 }
 
-// runSelfUpdate 检查并执行自我升级(从 Gitee 拉取最新版本)
+// runSelfUpdate 检查并执行自我升级(默认 Gitee，可选择 GitHub)
 func runSelfUpdate(args []string) {
 	fs := flag.NewFlagSet("self-update", flag.ExitOnError)
 	checkOnly := fs.Bool("check", false, "只检查是否有新版本,不执行升级")
 	assumeYes := fs.Bool("yes", false, "跳过交互确认,直接升级")
 	asJSON := fs.Bool("json", false, "输出 JSON(隐含非交互)")
+	source := fs.String("source", "", "升级来源: gitee 或 github，默认 MINIMCSM_SOURCE 或 gitee")
 	_ = fs.Parse(args)
 
 	type jsonOut struct {
@@ -331,7 +356,10 @@ func runSelfUpdate(args []string) {
 		os.Exit(1)
 	}
 
-	manifestURL := updater.ManifestURL()
+	manifestURL, err := updater.ManifestURLForSource(*source)
+	if err != nil {
+		fail(err)
+	}
 	mf, err := updater.FetchManifest(manifestURL)
 	if err != nil {
 		fail(err)

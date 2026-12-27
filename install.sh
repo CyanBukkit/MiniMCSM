@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # MiniMCSM 一键安装/升级脚本
 # 用法: curl -fsSL https://gitee.com/cyanbukkit/MiniMCSM/raw/master/install.sh | bash
+# GitHub: curl -fsSL https://raw.githubusercontent.com/CyanBukkit/MiniMCSM/main/install.sh | MINIMCSM_SOURCE=github bash
 set -euo pipefail
 
 log()  { printf '%s\n' "$*"; }
@@ -13,7 +14,7 @@ for arg in "$@"; do
     --no-service) NO_SERVICE=1 ;;
     -h|--help)
       log "用法: $0 [--no-service]"
-      log "环境变量: MINIMCSM_VERSION / MINIMCSM_REF / MINIMCSM_BIN_DIR"
+      log "环境变量: MINIMCSM_SOURCE(gitee|github) / MINIMCSM_VERSION / MINIMCSM_REF / MINIMCSM_BIN_DIR"
       exit 0 ;;
     *) die "未知参数: $arg" ;;
   esac
@@ -41,13 +42,24 @@ fi
 if [ -n "${MINIMCSM_VERSION:-}" ] && [ -z "${MINIMCSM_REF:-}" ]; then
   MINIMCSM_REF="v$MINIMCSM_VERSION"
 fi
-MINIMCSM_REF="${MINIMCSM_REF:-master}"
-RAW_BASE="${RAW_BASE:-https://gitee.com/cyanbukkit/MiniMCSM/raw/$MINIMCSM_REF}"
-ARCHIVE_URL="https://gitee.com/cyanbukkit/MiniMCSM/repository/archive/$MINIMCSM_REF.zip"
+MINIMCSM_SOURCE="${MINIMCSM_SOURCE:-gitee}"
+case "$MINIMCSM_SOURCE" in
+  gitee)
+    MINIMCSM_REF="${MINIMCSM_REF:-master}"
+    RAW_BASE="${RAW_BASE:-https://gitee.com/cyanbukkit/MiniMCSM/raw/$MINIMCSM_REF}"
+    ARCHIVE_URL="https://gitee.com/cyanbukkit/MiniMCSM/repository/archive/$MINIMCSM_REF.zip"
+    ;;
+  github)
+    MINIMCSM_REF="${MINIMCSM_REF:-main}"
+    RAW_BASE="${RAW_BASE:-https://raw.githubusercontent.com/CyanBukkit/MiniMCSM/$MINIMCSM_REF}"
+    ARCHIVE_URL="https://api.github.com/repos/CyanBukkit/MiniMCSM/zipball/$MINIMCSM_REF"
+    ;;
+  *) die "不支持的来源: $MINIMCSM_SOURCE(仅支持 gitee / github)" ;;
+esac
 MINIMCSM_BIN_DIR="${MINIMCSM_BIN_DIR:-$HOME/.local/bin}"
 TARGET="$MINIMCSM_BIN_DIR/minimcsm"
 
-log "MiniMCSM 安装器(架构: $ARCH, ref: $MINIMCSM_REF)"
+log "MiniMCSM 安装器(来源: $MINIMCSM_SOURCE, 架构: $ARCH, ref: $MINIMCSM_REF)"
 
 TMPDIR_WORK="$(mktemp -d)"
 cleanup() { rm -rf "$TMPDIR_WORK"; }

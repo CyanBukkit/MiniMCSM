@@ -11,7 +11,7 @@ import (
 )
 
 const defaultBatchIntervalSeconds = 90
-const maxBatchIntervalSeconds = 2147483
+const maxBatchIntervalSeconds = config.MaxPlanIntervalSeconds
 
 func parseBatchInterval(value string) (time.Duration, error) {
 	value = strings.TrimSpace(value)

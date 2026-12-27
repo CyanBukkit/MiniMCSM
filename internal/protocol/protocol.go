@@ -46,7 +46,8 @@ const ProtocolVersion = 1
 //	sha256 校验后原子替换二进制并自动重启 daemon,实现免 SSH 的自我升级通道。
 //
 // 1.3.2: 批量 start/stop 支持自定义固定间隔，空值默认 90 秒；不预查运行状态。
-var Version = "1.3.2"
+// 1.3.3: 持久化启动编排，按保存顺序批量开服；安装和自我升级支持 GitHub 可选来源。
+var Version = "1.3.3"
 
 // 请求类型
 const (

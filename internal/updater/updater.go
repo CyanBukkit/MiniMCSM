@@ -19,6 +19,7 @@ import (
 
 // DefaultManifestURL 是发布清单的默认地址(可用环境变量 MINIMCSM_MANIFEST_URL 覆盖,便于测试)。
 const DefaultManifestURL = "https://gitee.com/cyanbukkit/MiniMCSM/raw/master/dist/version.json"
+const GitHubManifestURL = "https://raw.githubusercontent.com/CyanBukkit/MiniMCSM/main/dist/version.json"
 
 // BinaryEntry 描述某个平台对应的发布文件
 type BinaryEntry struct {
@@ -33,7 +34,25 @@ type Manifest struct {
 	Binaries  map[string]BinaryEntry `json:"binaries"`
 }
 
-// ManifestURL 返回当前应使用的清单地址(环境变量优先)
+// ManifestURLForSource 显式来源优先；未指定时保留自定义清单 URL 的既有行为。
+func ManifestURLForSource(source string) (string, error) {
+	if source == "" {
+		if v := os.Getenv("MINIMCSM_MANIFEST_URL"); v != "" {
+			return v, nil
+		}
+		source = os.Getenv("MINIMCSM_SOURCE")
+	}
+	switch source {
+	case "", "gitee":
+		return DefaultManifestURL, nil
+	case "github":
+		return GitHubManifestURL, nil
+	default:
+		return "", fmt.Errorf("不支持的来源 %q，请使用 gitee 或 github", source)
+	}
+}
+
+// ManifestURL 保留原有默认地址接口。
 func ManifestURL() string {
 	if v := os.Getenv("MINIMCSM_MANIFEST_URL"); v != "" {
 		return v
